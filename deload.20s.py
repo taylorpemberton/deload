@@ -15,6 +15,7 @@ With no arguments it prints the menu. SwiftBar runs it every 20 seconds, so it m
 cheap: one ps, one lsof, at most one docker ps. With arguments it does what a menu item asked:
 
   pause|resume|stop|remove <worktree>
+  prune                                     offer each worktree whose pull request is over
   cancel <pid> <check>
   push-unchecked <pid> <check>              cancel a push, then repeat it with --no-verify
   pr <worktree> <branch>                    open its pull request in the browser
@@ -42,6 +43,7 @@ import subprocess
 import sys
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 HOME = os.path.expanduser("~")
@@ -794,6 +796,9 @@ def menu():
             when = "in use" if row["live"] else ago(now - row["session"]["at"]) if row["session"] else "no recent session"
             item(f"{clean(row['name'], 44)} · {when}", 1)
             print(side, end="")
+        if any("Delete worktree" in side and "github" in read(f"{row['main']}/.git/config") for row, side in shown):
+            item("Prune merged worktrees…", 0, ("prune",),
+                 tooltip="Checks GitHub, then lists the ones that are done. You pick, and nothing goes before that.")
     if any(c.get("on") == "menu" and (level or not c.get("busy")) for c in CONFIG["commands"]):
         print("---")
         command_items("menu", "", 0, level)
@@ -1092,7 +1097,7 @@ def open_pr(tree, branch):
     return f"PR {prs.stdout.split()[0]} is still open." if prs.stdout.strip() else None
 
 
-def refuse_removal(tree, trees, procs):
+def refuse_removal(tree, trees, procs, ask_github=True, running=None):
     """Why this worktree must stay, or None. Anything it cannot check counts as a reason."""
     branch = trees[tree]["branch"]
     if tree == trees[tree]["main"]:
@@ -1109,7 +1114,7 @@ def refuse_removal(tree, trees, procs):
     kept = [*CONFIG["protected"], INTERACTIVE.pattern]
     if any(p.tree == tree and any(re.search(pattern, p.args) for pattern in kept) for p in procs.values()):
         return "An editor, a terminal program or a protected process is open in it."
-    found = stacks(procs, trees, protected=True)
+    found = stacks(procs, trees, protected=True) if running is None else running
     if found is None:
         return "Docker did not say what is running in it. Try again."
     if controllable(tree, procs) or any(tree in stack["dirs"] for stack in found.values()):
@@ -1120,7 +1125,7 @@ def refuse_removal(tree, trees, procs):
     if status.stdout.strip():
         return f"It has {len(status.stdout.strip().splitlines())} uncommitted files."
     if branch:
-        return open_pr(tree, branch)
+        return open_pr(tree, branch) if ask_github else None
     # With no branch, removing the folder can lose the commits.
     kept = sh("git", "-C", tree, "branch", "-a", "--contains", "HEAD", "--format=%(refname)").stdout.splitlines()
     return None if any(r.startswith("refs/") for r in kept) else "Its commits are on no branch, so they would be lost."
@@ -1146,9 +1151,132 @@ def remove(tree):
     reason = refuse_removal(tree, trees, procs) if tree in trees else "It is already gone."
     if reason:
         return notify(f"Kept {name}. {reason}")
-    # No --force, so Git refuses too when something changed.
+    problem = delete_folder(tree, trees)
+    notify(f"Could not delete {name}: {problem}" if problem else f"Deleted {name}. Its branch stays.")
+
+
+def delete_folder(tree, trees):
+    """What went wrong, or None. No --force, so Git refuses too when something changed."""
     result = sh("git", "-C", trees[tree]["main"], "-c", "status.showUntrackedFiles=normal", "worktree", "remove", tree, timeout=600)
-    notify(f"Could not delete {name}: {result.stderr.strip()[:120]}" if result.returncode else f"Deleted {name}. Its branch stays.")
+    return (result.stderr.strip()[:120] or "Git gave no reason.") if result.returncode else None
+
+
+def finished(trees):
+    """{worktree: "merged PR 12"} for each one whose pull request is over and holds all of its commits."""
+    found, asked = {}, {}
+    with ThreadPoolExecutor(8) as pool:
+        heads = dict(zip(trees, pool.map(lambda t: sh("git", "-C", t, "rev-parse", "HEAD").stdout.strip(), trees)))
+    for tree, info in trees.items():
+        main, branch = info["main"], info["branch"]
+        if tree == main or not branch or "github" not in read(f"{main}/.git/config"):
+            continue
+        if main not in asked:
+            # One question for each repo. An older pull request than these is left out, which only keeps its worktree.
+            answer = sh("gh", "pr", "list", "--state", "all", "--limit", "1000", "--json", "number,state,headRefName,headRefOid",
+                        timeout=120, cwd=main)
+            asked[main] = json.loads(answer.stdout) if not answer.returncode and answer.stdout.strip() else None
+        if asked[main] is None:
+            return None
+        head = heads[tree]
+        # A branch can be pushed under another name, so its last commit counts too.
+        mine = [pr for pr in asked[main] if head and (pr["headRefName"] == branch or pr["headRefOid"] == head)]
+        if not mine or any(pr["state"] == "OPEN" for pr in mine):
+            continue
+        last = max(mine, key=lambda pr: pr["number"])
+        if last["headRefOid"] == head or not sh("git", "-C", tree, "merge-base", "--is-ancestor", "HEAD", last["headRefOid"]).returncode:
+            found[tree] = f"{last['state'].lower()} PR {last['number']}"
+    return found
+
+
+# A window with a checkbox for each row. AppleScript's own list needs Command-click, which is easy to get wrong.
+CHECKLIST = """
+ObjC.import("Cocoa")
+function run([input]) {
+  const { title, text, button, icon, rows } = JSON.parse(input), app = $.NSApplication.sharedApplication
+  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
+  const alert = $.NSAlert.alloc.init, high = 24, wide = 420, tall = Math.max(rows.length * high, 1)
+  alert.messageText = title
+  alert.informativeText = text
+  const image = $.NSImage.alloc.initWithContentsOfFile(icon)
+  if (!image.isNil()) alert.icon = image
+  const page = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, wide, tall))
+  const boxes = rows.map(([label, on], i) => {
+    const box = $.NSButton.alloc.initWithFrame($.NSMakeRect(4, tall - (i + 1) * high, wide - 24, high))
+    box.setButtonType($.NSButtonTypeSwitch)
+    box.title = label
+    box.state = on ? 1 : 0
+    page.addSubview(box)
+    return box
+  })
+  const scroll = $.NSScrollView.alloc.initWithFrame($.NSMakeRect(0, 0, wide, Math.min(tall, high * 11.5)))
+  scroll.hasVerticalScroller = true
+  scroll.drawsBackground = false
+  scroll.documentView = page
+  alert.accessoryView = scroll
+  // The first button answers Return, so it is the safe one.
+  alert.addButtonWithTitle("Keep them")
+  alert.addButtonWithTitle(button)
+  alert.window.level = $.NSFloatingWindowLevel
+  alert.layout  // Scrolling before this is lost.
+  page.scrollPoint($.NSMakePoint(0, tall - Math.min(tall, high * 11.5)))
+  // A space typed as the window opens lands on a checkbox, never on the delete button.
+  alert.window.initialFirstResponder = boxes[0]
+  app.activateIgnoringOtherApps(true)
+  const yes = Number(alert.runModal) === 1001
+  return JSON.stringify(yes ? boxes.flatMap((box, i) => (Number(box.state) === 1 ? [i] : [])) : [])
+}
+"""
+
+
+def choose(labels, ticked, title, text, button):
+    """The labels left ticked, or [] when the user backs out."""
+    ask = {"title": title, "text": text, "button": button, "rows": [[label, label in ticked] for label in labels],
+           "icon": os.path.join(os.path.dirname(os.path.realpath(__file__)), "brand", "icon.png")}
+    answer = sh("osascript", "-l", "JavaScript", "-e", CHECKLIST, json.dumps(ask), timeout=1800)
+    if answer.returncode:
+        return []
+    return [labels[i] for i in json.loads(answer.stdout or "[]")]
+
+
+def prune():
+    """Offer every worktree whose pull request is over, merged ones ticked, then delete the picked ones."""
+    notify("Checking GitHub for finished pull requests…")
+    app, _, rows, _ = gather()
+    over = finished(app.trees)
+    if over is None:
+        return tell("The gh tool could not list the pull requests. Check that it is installed and signed in.")
+    live = {row["tree"] for row in rows if row["live"] or row["busy"]}
+    idle = [t for t in over if t not in live]
+    running = stacks(app.procs, app.trees, protected=True)
+    if running is None:
+        return tell("Docker did not say what is running. Try again.")
+    with ThreadPoolExecutor(8) as pool:
+        reasons = list(pool.map(lambda t: refuse_removal(t, app.trees, app.procs, ask_github=False, running=running), idle))
+    ready = sorted((t for t, reason in zip(idle, reasons) if not reason), key=lambda t: not over[t].startswith("merged"))
+    labels = {f"{os.path.basename(t)} · {over[t]}": t for t in ready}
+    if not labels:
+        return tell("Nothing to prune. A worktree counts once its pull request is merged or closed, and nothing in it is unsaved or running.")
+    if DRY:
+        return print("\n".join(f"would offer {label}" for label in labels))
+    picked = choose(
+        list(labels), [label for label, tree in labels.items() if over[tree].startswith("merged")],
+        "Prune the ticked worktrees?",
+        "Each folder is deleted with everything Git ignores in it, such as .env. That cannot be undone. Branches and commits stay.\n\n"
+        f"{len(labels)} listed. Anything open, running, or unsaved is left out.", "Prune",
+    )
+    gone, kept = 0, []
+    for label in picked:
+        # Checked again for each: the list can sit open, and every delete takes a while.
+        tree = labels[label]
+        procs, trees = snapshot()
+        reason = refuse_removal(tree, trees, procs) if tree in trees else "It is already gone."
+        reason = reason or delete_folder(tree, trees)
+        gone += not reason
+        kept += [f"{os.path.basename(tree)}: {reason}"] if reason else []
+    if kept:
+        tell(f"Pruned {gone}. Kept {len(kept)}:\n\n" + "\n".join(kept[:10]))
+    elif picked:
+        tell(f"Pruned {gone} worktree{'s' * (gone != 1)}. Their branches stay.")
 
 
 def close_sim(udid):
@@ -1203,6 +1331,7 @@ def init():
 
 ACTIONS = {
     "pause": (signal_tree, 1), "resume": (signal_tree, 1), "stop": (signal_tree, 1), "remove": (remove, 1),
+    "prune": (prune, 0),
     "cancel": (cancel, 2), "pr": (view_pr, 2), "push-unchecked": (push_unchecked, 2), "close-sim": (close_sim, 1), "quick": (quick, 2), "init": (init, 0),
 }
 

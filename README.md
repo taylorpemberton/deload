@@ -17,6 +17,7 @@ It's for people who run several Claude Code, Codex, or Cursor sessions at once a
 - **Worth pausing** lists worktrees that went quiet 15 to 60 minutes ago. On a busy Mac it also offers the heaviest ones you are using.
 - **Working now** lists pushes, tests, simulators, and any worktree using the CPU.
 - **Quiet worktrees** holds the rest. Delete the ones you are done with here.
+- **Prune merged worktrees** checks GitHub, then lists every worktree whose pull request is merged or closed. You choose which go. It leaves out anything open, running, or unsaved.
 
 When the dot is about memory or load instead of CPU, the menu bar says so: `🔴 40% memory`.
 
@@ -86,12 +87,6 @@ A command is a label and the words to run. `{path}`, `{branch}`, and `{name}` ar
 ```
 
 Add `"terminal": true` to see it run, `"confirm": "Sure?"` to be asked first, or `"on": "menu"` to put it in the main menu. With `"busy": true` too, it shows only while the dot is yellow or red.
-
-If your team has a script that prunes merged worktrees, this puts it in the menu:
-
-```json
-{ "label": "Prune merged worktrees…", "run": ["bash", "-c", "cd ~/code/my-app && ./prune.sh"], "on": "menu", "terminal": true }
-```
 
 ## Add-ons
 

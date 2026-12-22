@@ -331,6 +331,86 @@ class DeloadTests(unittest.TestCase):
     def far_branches(self):
         return subprocess.run(["git", "-C", f"{self.base}/far.git", "branch"], capture_output=True, text=True).stdout.split()
 
+    def finished_setup(self, state="MERGED", head=None, code=0):
+        """Two worktrees on GitHub. `feature` has a pull request in this state, and `other` has none."""
+        git(self.repo, "remote", "add", "origin", "https://github.com/example/none.git")
+        self.other = f"{self.base}/other"
+        git(self.repo, "worktree", "add", "-q", "-b", "other", self.other)
+        git(self.other, "commit", "-q", "--allow-empty", "-m", "mine")
+        real = self.lb.sh
+        head = head or real("git", "-C", self.tree, "rev-parse", "HEAD").stdout.strip()
+        prs = [{"number": 7, "state": state, "headRefName": "feature", "headRefOid": head}]
+
+        def fake(*a, **k):
+            if a[0] != "gh":
+                return real(*a, **k)
+            return subprocess.CompletedProcess(a, code, json.dumps(prs) if "all" in a else "", "")
+
+        self.lb.sh = fake
+        self.offered, self.ticked = [], []
+        self.lb.choose = lambda labels, ticked, *words: self.offered.extend(labels) or self.ticked.extend(ticked) or (labels if self.answer else [])
+
+    def test_prune_offers_only_what_is_over(self):
+        self.finished_setup()
+        self.assertIn("Prune merged worktrees…", self.menu())
+        self.lb.main(["prune"])
+        self.assertEqual(self.offered, ["feature · merged PR 7"])
+        self.assertEqual(self.ticked, self.offered)
+        self.assertTrue(os.path.isdir(self.tree), "nothing goes without a yes")
+        self.answer = True
+        self.lb.main(["prune"])
+        self.assertFalse(os.path.exists(self.tree))
+        self.assertTrue(os.path.isdir(self.other))
+        git(self.repo, "rev-parse", "--verify", "feature")
+
+    def test_prune_keeps_open_unsaved_unpushed_and_running_work(self):
+        self.answer = True
+        self.finished_setup("OPEN")
+        self.lb.prune()
+        self.assertEqual(self.offered, [])
+        self.finished_setup_again("CLOSED")
+        open(f"{self.tree}/new.txt", "w").close()
+        self.lb.prune()
+        self.assertEqual(self.offered, [], "an unsaved file")
+        os.remove(f"{self.tree}/new.txt")
+        git(self.tree, "commit", "-q", "--allow-empty", "-m", "after the merge")
+        self.lb.prune()
+        self.assertEqual(self.offered, [], "a commit the pull request never had")
+        git(self.tree, "reset", "-q", "--hard", "HEAD~1")
+        server = self.server()
+        self.lb.prune()
+        self.assertEqual(self.offered, [], "a server")
+        server.kill(), server.wait()
+        self.lb.prune()
+        self.assertEqual(self.offered, ["feature · closed PR 7"])
+        self.assertEqual(self.ticked, [], "closed without merging, so it starts unticked")
+
+    def finished_setup_again(self, state):
+        git(self.repo, "remote", "remove", "origin")
+        git(self.repo, "worktree", "remove", self.other)
+        git(self.repo, "branch", "-q", "-D", "other")
+        self.load()
+        self.finished_setup(state)
+
+    def test_prune_checks_each_one_again_and_says_what_it_kept(self):
+        self.finished_setup()
+
+        def choose(labels, ticked, *words):
+            open(f"{self.tree}/new.txt", "w").close()  # Work began while the list was open.
+            return labels
+
+        self.lb.choose = choose
+        self.lb.prune()
+        self.assertTrue(os.path.isdir(self.tree))
+        self.assertIn("uncommitted", self.said[-1])
+
+    def test_prune_stops_when_github_cannot_answer(self):
+        self.finished_setup(code=1)
+        self.answer = True
+        self.lb.prune()
+        self.assertIn("could not list", self.said[-1])
+        self.assertEqual(self.offered, [])
+
     def test_push_no_verify_asks_then_sends_the_same_push(self):
         push = self.slow_push()
         check = self.proc(push.pid).check
@@ -557,9 +637,9 @@ class DeloadTests(unittest.TestCase):
                 self.assertTrue("color=" in line or has_side_menu, line)
 
     def test_a_busy_mac_offers_the_heaviest_worktree_even_in_use(self):
-        self.lb.hanging = lambda procs: []  # The clock below would age this Mac's real jobs too.
         self.server()
         self.quiet(1)
+        self.lb.hanging = lambda procs: []  # The clock above ages this Mac's real jobs too.
         app, _, rows, _ = self.lb.gather()
         row = next(row for row in rows if row["tree"] == self.tree)
         row["mine"][0].cpu = 40 * self.lb.CORES
