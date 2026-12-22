@@ -398,6 +398,17 @@ class DeloadTests(unittest.TestCase):
         self.assertEqual(found("5 1 S 0.0 9 45:00 python3 my-queue jest"), [])
         self.assertEqual(found("4 1 S 0.0 9 45:00 git push", "5 4 S 0.0 9 45:00 node /x/jest"), [])
 
+    def test_the_menu_bar_names_the_cause_when_cpu_is_not_it(self):
+        for args, want in (
+            ((95, 9, 1, 2), ""), ((40, 9, 4, 2), " memory"), ((40, 900, 1, 2), " load"),
+            ((70, 9, 2, 1), ""), ((20, 9, 2, 1), " memory"), ((70, 9, 4, 2), " memory"), ((20, 90, 1, 1), " load"), ((20, 1, 1, 0), ""),
+        ):
+            self.assertEqual(self.lb.why(*args), want, args)
+
+    def test_a_status_symbol_is_also_in_words(self):
+        self.server()
+        self.assertIn("--Status: running, no recent session", self.menu())
+
     def test_the_examples_load(self):
         examples = {}
         for name in ("ports", "template"):

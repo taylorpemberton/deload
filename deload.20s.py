@@ -44,6 +44,8 @@ CLAUDE_SESSIONS = f"{HOME}/Library/Application Support/Claude/claude-code-sessio
 SIMULATORS = f"{HOME}/Library/Developer/CoreSimulator/Devices"
 PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + f"{HOME}/.local/bin"
 CORES = os.cpu_count() or 8
+# For a light menu, then a dark one. Each passes 4.5:1 contrast there.
+GRAY, RED = "#5c5c5c,#adadad", "#b3261e,#ff8a80"
 
 DEFAULTS = {
     # Repositories to watch. Globs work. Every worktree of each one is found on its own.
@@ -484,7 +486,7 @@ def item(text, depth=0, action=None, in_terminal=False, **params):
 
 
 def header(text):
-    item(text, size="12", color="gray")
+    item(text, size="12", color=GRAY)
 
 
 def ago(seconds):
@@ -519,6 +521,13 @@ def app_name(args):
         return "Docker"
     match = re.search(r"/([^/]+)\.app/", args)
     return match.group(1) if match else os.path.basename(args.split()[0]).lstrip("-")
+
+
+def why(used, load, pressure, level):
+    """The word beside the dot when the CPU number does not explain its color."""
+    if (used >= 90) if level == 2 else (level == 0 or used >= 65):
+        return ""
+    return " memory" if pressure >= (4 if level == 2 else 2) else " load"
 
 
 def health(procs):
@@ -639,7 +648,7 @@ def quick_section(app, rows, width):
     picks = quick_picks(app, rows)
     print("---")
     if not picks:
-        return item("Nothing to stop or pause", color="gray")
+        return item("Nothing to stop or pause", color=GRAY)
     for verb, title, mark, every in (
         ("stop", "Stop first", "✕", "Stop all"), ("pause", "Pause for now", "⏸", "Pause all"), ("resume", "Paused", "▶", "Resume all"),
     ):
@@ -671,12 +680,12 @@ def menu():
     names = {r["tree"]: r["name"] for r in rows}
     used, load, pressure, level = health(procs)
 
-    print(f"{('🟢', '🟡', '🔴')[level]} {used:.0f}%\n---")
+    print(f"{('🟢', '🟡', '🔴')[level]} {used:.0f}%{why(used, load, pressure, level)}\n---")
     if CONFIG_PROBLEM:
-        item(f"⚠️ {clean(CONFIG_PROBLEM, 50)}", color="red")
+        item(f"⚠️ {clean(CONFIG_PROBLEM, 50)}", color=RED)
     item(f"CPU {used:.0f}% · load {load:.0f}")
     if pressure > 1:
-        item("Memory is tight" if pressure == 2 else "Memory is full", color="red")
+        item("Memory is tight" if pressure == 2 else "Memory is full", color=RED)
     if "quick" not in hide:
         quick_section(app, rows, width)
         print("---")
@@ -703,7 +712,7 @@ def menu():
     command_items("menu", "", 0)
     for name, module in loaded.items():
         if isinstance(module, str):
-            item(f"⚠️ {name}.py: {clean(module, 50)}", color="red")
+            item(f"⚠️ {name}.py: {clean(module, 50)}", color=RED)
     item("Refresh")
 
 
@@ -734,7 +743,7 @@ def jobs_section(procs, names, rows, sims, width):
         item(f"{name} · {clean(names.get(p.tree, 'no worktree'), width)} · {short_age(p.age)}")
         item("Cancel this push…" if name == "Push" else "Cancel this job", 1, ("cancel", str(p.pid), p.check))
     if CONFIG["simulator_limit"] and len(sims) > CONFIG["simulator_limit"]:
-        item(f"⚠️ {len(sims)} simulators open, limit {CONFIG['simulator_limit']}", color="red")
+        item(f"⚠️ {len(sims)} simulators open, limit {CONFIG['simulator_limit']}", color=RED)
     for sim in sims:
         owner = next((r["name"] for r in rows if sim in r["sims"]), sim["name"])
         item(f"Simulator · {clean(owner, width)}")
@@ -756,6 +765,8 @@ def details(row, depth, app, loaded, width):
         item(clean(row["name"], 70), depth)
     if running:
         item("Running: " + ", ".join(running), depth)
+    if row["busy"]:
+        item("Status: " + ("paused" if row["paused"] else "session active" if row["live"] else "running, no recent session"), depth)
     item(f"Folder: {os.path.basename(tree)}", depth)
     item(f"Branch: {clean(row['branch'] or 'none (detached)', 70)}", depth)
     if mine:

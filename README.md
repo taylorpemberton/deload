@@ -31,7 +31,9 @@ In use (3)
 Idle (12)                        ›  Remove worktree…
 ```
 
-`●` an agent was active in the last 15 minutes. `○` something is running, with no recent session. `⏸` paused.
+`●` an agent was active in the last 15 minutes. `○` something is running, with no recent session. `⏸` paused. The side menu says the same in words.
+
+When the dot is about memory or load and not CPU, the menu bar says so: `🔴 40% memory`.
 
 ## Stop first, pause for now
 
