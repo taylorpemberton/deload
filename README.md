@@ -1,4 +1,4 @@
-![Three see-through weight plates on a bar](brand/banner-dark.png)
+<img src="brand/icon.png" width="128" alt="The Deload logo, a weight plate half in the dark">
 
 # Deload
 
@@ -8,7 +8,7 @@ A Mac menu bar app for git worktrees. See which worktree or coding agent session
 
 It's for people who run several Claude Code, Codex, or Cursor sessions at once and wonder why the Mac is slow.
 
-<img src="brand/menu.png" width="600" alt="The Deload menu with made-up names. It lists what to stop first, what to pause, running jobs, and each worktree with its share of the CPU. The side menu of a push offers Open pull request, Push --no-verify, and Cancel this push.">
+<img src="brand/menu.png" width="625" alt="The Deload menu with made-up names. It lists what to stop first, what to pause, running jobs, and each worktree with its share of the CPU. The side menu of a push offers Open pull request, Push --no-verify, and Cancel this push.">
 
 `●` an agent was active in the last 15 minutes. `○` something is running, with no recent session. `⏸` paused. The side menu says the same in words.
 

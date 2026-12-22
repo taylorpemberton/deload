@@ -1,88 +1,45 @@
-"""Draws the Deload brand images: three weight plates on a bar, each lighter than the last, as an x-ray.
+"""Draws the Deload logo: one weight plate, half in the dark.
 
 Needs numpy and Pillow. Run: python3 brand/render.py"""
-
 import os
-
 import numpy as np
 from PIL import Image, ImageDraw
+HERE=os.path.dirname(os.path.abspath(__file__))
+def blur(m,s):
+    p=int(s*3)+2; m=np.pad(m,p,mode="edge"); h,w=m.shape
+    k=np.exp(-2*(np.pi*s)**2*(np.fft.fftfreq(h)[:,None]**2+np.fft.rfftfreq(w)[None]**2))
+    return np.fft.irfft2(np.fft.rfft2(m)*k,s=(h,w))[p:-p,p:-p]
+W,H=1600,900
+Y,X=np.mgrid[0:H,0:W].astype('f4')
+def ss(a,b,x): t=np.clip((x-a)/(b-a),0,1); return t*t*(3-2*t)
+def plate(img,cx,cy,R,squash,rot,thick,light,near,far,top):
+    """A solid plate. Light falls along `light` degrees; focus goes from `near` to `far` blur."""
+    a=np.radians(rot); u=(X-cx)*np.cos(a)+(Y-cy)*np.sin(a); v=-(X-cx)*np.sin(a)+(Y-cy)*np.cos(a)
+    q=lambda du,r: np.hypot((u-du)/squash,v)-r
+    body=np.min([q(d,R) for d in np.linspace(0,thick,14)],0)
+    mask=ss(1,-1,body); face=ss(1.5,-1.5,q(0,R)); hole=ss(1.5,-1.5,q(0,R*.15)); wall=ss(1.5,-1.5,np.maximum(q(0,R*.15),-q(thick*.8,R*.15)))
+    b=np.radians(light); g=((X-cx)*np.cos(b)+(Y-cy)*np.sin(b))/R
+    lit=.03+.97*ss(-1.0,1.05,g)
+    tone=top*lit*(.62+.38*face); rim=ss(6,0,np.abs(q(0,R)))*face; tone=tone+rim*top*.16*lit
+    dish=ss(R*.05,0,np.abs(q(0,R*.74))); tone=tone*(1-.16*dish*face)
+    alpha=mask*(1-hole*(1-wall)); tone=tone*(1-.80*wall)
+    f=ss(-1,1,g)
+    def soft(m,s): return blur(m,s)
+    A=soft(alpha*tone,near)*f+soft(alpha*tone,far)*(1-f); M=soft(alpha,near)*f+soft(alpha,far)*(1-f)
+    return img*(1-M*.92)+A
+def finish(img,name):
+    rng=np.random.default_rng(4); n=blur(rng.normal(0,1,img.shape),.55); n/=n.std()
+    out=img+n*(.006+.045*np.sqrt(np.clip(img,0,1))*.55)
+    Image.fromarray((255*np.clip(out,0,1)).round().astype('uint8')).save(f'{HERE}/{name}',optimize=True)
+bg=np.full((H,W),.022,'f4')
+a=plate(bg,800,450,330,.72,16,46,140,1.6,26,.50); finish(a,'homage/one-plate.png')
+b=plate(bg,1330,190,330,.60,28,50,50,14,34,.40)
+b=plate(b,170,300,300,.52,-20,44,200,16,34,.34)
+b=plate(b,760,520,265,.74,16,40,140,1.4,18,.54); finish(b,'homage/three-plates.png')
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-# Position along the bar, radius, half thickness, brightness.
-PLATES = [(-1.00, 1.00, 0.13, 1.00), (0.06, 0.74, 0.10, 0.66), (0.92, 0.50, 0.075, 0.40)]
-HOLE, ROUND, BAR = 0.12, 0.05, (0.045, 1.75, 0.5)
-YAW, PITCH = np.radians(-57), np.radians(14)
-
-
-def plate(x, r, radius, half):
-    """Distance to a disc with a hole. The face is thinner between the hub and the rim."""
-    middle, width = (radius + HOLE) / 2, (radius - HOLE) / 2
-    dish = 0.5 * half / (1 + (np.abs(r - middle) / (width * 0.62)) ** 10)
-    dx, dr = np.abs(x) - (half - dish) + ROUND, np.abs(r - middle) - width + ROUND
-    return np.hypot(np.maximum(dx, 0), np.maximum(dr, 0)) + np.minimum(np.maximum(dx, dr), 0) - ROUND
-
-
-def render(width, height, scale, steps=620):
-    """Adds up the surfaces each ray crosses. Edges glow and faces stay clear, like an x-ray."""
-    u = (np.arange(width, dtype=np.float32) + 0.5 - width / 2) / height / scale - 0.10
-    v = -(np.arange(height, dtype=np.float32) + 0.5 - height / 2) / height / scale
-    u, v = np.meshgrid(u, v)
-    cy, sy, cp, sp = np.cos(YAW), np.sin(YAW), np.cos(PITCH), np.sin(PITCH)
-    light, depth = np.zeros_like(u), np.linspace(-2.1, 2.1, steps, dtype=np.float32)
-    step = depth[1] - depth[0]
-    for t in depth:
-        y, z = v * cp - t * sp, v * sp + t * cp
-        x, z = u * cy + z * sy, -u * sy + z * cy
-        r = np.hypot(y, z)
-        for at, radius, half, bright in PLATES:
-            d = plate(x - at, r, radius, half)
-            light += bright * step * (np.exp(-((d / 0.0085) ** 2)) * 4.2 + np.where(d < 0, 0.10, 0))
-        radius, end, bright = BAR
-        d = np.maximum(r - radius, np.abs(x) - end)
-        light += bright * step * np.exp(-((d / 0.0085) ** 2)) * 4.2
-    return 1 - np.exp(-1.35 * np.maximum(light - 0.03, 0))
-
-
-def center(light):
-    """Moves the plates to the middle by their outline."""
-    ys, xs = np.where(light > 0.02)
-    move = [round((size - 1 - at.min() - at.max()) / 2) for size, at in zip(light.shape, (ys, xs))]
-    return np.roll(light, move, axis=(0, 1))
-
-
-def film(light, paper):
-    """White on black, or the same film as a negative."""
-    value = np.clip(light, 0, 1) if paper == "dark" else 1 - np.clip(light * 0.92, 0, 1)
-    noise = np.random.default_rng(1).uniform(-0.5, 0.5, value.shape)  # Stops bands in the soft grays.
-    noise[(value <= 0) | (value >= 1)] = 0
-    return Image.fromarray(np.clip(value * 255 + noise, 0, 255).round().astype("uint8"))
-
-
-def rounded(image, radius):
-    """Clear corners. GitHub drops CSS, so the rounding has to be in the file."""
-    mask = Image.new("L", (image.width * 4, image.height * 4), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, mask.width - 1, mask.height - 1), radius * 4, fill=255)
-    image = image.convert("LA")
-    image.putalpha(mask.resize(image.size, Image.LANCZOS))
-    return image
-
-
-def main():
-    art = center(render(1600, 1000, 0.34))
-    for paper, back in (("dark", 0), ("light", 255)):
-        banner = Image.new("L", (2560, 1280), back)
-        banner.paste(film(art, paper), (480, 140))
-        # 24 pixels at the 838 that GitHub shows a README image.
-        rounded(banner, 73).save(f"{HERE}/banner-{paper}.png", optimize=True)
-        if paper == "dark":
-            banner.resize((1280, 640), Image.LANCZOS).save(f"{HERE}/social.png", optimize=True)
-    square = np.pad(art, ((50, 50), (0, 0)))[:, 250:1350]
-    icon = film(square, "dark").resize((1024, 1024), Image.LANCZOS).convert("RGBA")
-    mask = Image.new("L", (4096, 4096), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, 4095, 4095), 920, fill=255)
-    icon.putalpha(mask.resize((1024, 1024), Image.LANCZOS))
-    icon.save(f"{HERE}/icon.png", optimize=True)
-
-
-if __name__ == "__main__":
-    main()
+# The same plate, larger, for the logo.
+W=H=1024; Y,X=np.mgrid[0:H,0:W].astype('f4')
+finish(plate(np.full((H,W),.022,'f4'),495,510,420,.72,16,58,140,2,33,.50),'icon.png')
+mask=Image.new('L',(4096,4096)); ImageDraw.Draw(mask).rounded_rectangle((0,0,4095,4095),192*4,fill=255)  # 24 px at 128 wide.
+icon=Image.open(f'{HERE}/icon.png').convert('LA'); icon.putalpha(mask.resize((W,H),Image.LANCZOS)); icon.save(f'{HERE}/icon.png',optimize=True)
+Image.open(f'{HERE}/homage/one-plate.png').crop((0,50,1600,850)).resize((1280,640),Image.LANCZOS).save(f'{HERE}/social.png',optimize=True)
