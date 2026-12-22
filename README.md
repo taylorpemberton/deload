@@ -1,9 +1,11 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="brand/banner-dark.png">
-  <img src="brand/banner-light.png" alt="Deload. Take the load off your Mac.">
+  <img src="brand/banner-light.png" alt="Three see-through weight plates on a bar">
 </picture>
 
 # Deload
+
+**Take the load off your Mac.**
 
 A Mac menu bar app for git worktrees. See which worktree or coding agent session is using your CPU, then pause it, stop it, or remove it.
 

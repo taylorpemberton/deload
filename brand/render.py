@@ -1,13 +1,11 @@
 """Draws the Deload brand images: three weight plates on a bar, each lighter than the last, as an x-ray.
 
-Needs numpy, Pillow, and EB Garamond (free, from Google Fonts).
-Run: python3 brand/render.py path/to/EBGaramond.ttf"""
+Needs numpy and Pillow. Run: python3 brand/render.py"""
 
 import os
-import sys
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Position along the bar, radius, half thickness, brightness.
@@ -60,23 +58,11 @@ def film(light, paper):
     return Image.fromarray(np.clip(value * 255 + noise, 0, 255).round().astype("uint8"))
 
 
-def centered(image, lines, top, size, font, gap, track):
-    draw = ImageDraw.Draw(image)
-    face = ImageFont.truetype(font, size)
-    for number, (text, ink) in enumerate(lines):
-        wide = sum(draw.textlength(c, face) + track for c in text) - track
-        x = (image.width - wide) / 2
-        for c in text:
-            draw.text((x, top + number * gap), c, ink, font=face)
-            x += draw.textlength(c, face) + track
-
-
-def main(font):
+def main():
     art = center(render(1600, 1000, 0.34))
-    for paper, back, ink, soft in (("dark", 0, 255, 150), ("light", 255, 0, 110)):
+    for paper, back in (("dark", 0), ("light", 255)):
         banner = Image.new("L", (2560, 1280), back)
-        banner.paste(film(art, paper), (480, 20))
-        centered(banner, [("DELOAD", ink), ("TAKE THE LOAD OFF YOUR MAC", soft)], 1010, 54, font, 76, 4)
+        banner.paste(film(art, paper), (480, 140))
         banner.save(f"{HERE}/banner-{paper}.png", optimize=True)
         if paper == "dark":
             banner.resize((1280, 640), Image.LANCZOS).save(f"{HERE}/social.png", optimize=True)
@@ -89,4 +75,4 @@ def main(font):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main()
