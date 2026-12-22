@@ -58,12 +58,22 @@ def film(light, paper):
     return Image.fromarray(np.clip(value * 255 + noise, 0, 255).round().astype("uint8"))
 
 
+def rounded(image, radius):
+    """Clear corners. GitHub drops CSS, so the rounding has to be in the file."""
+    mask = Image.new("L", (image.width * 4, image.height * 4), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, mask.width - 1, mask.height - 1), radius * 4, fill=255)
+    image = image.convert("LA")
+    image.putalpha(mask.resize(image.size, Image.LANCZOS))
+    return image
+
+
 def main():
     art = center(render(1600, 1000, 0.34))
     for paper, back in (("dark", 0), ("light", 255)):
         banner = Image.new("L", (2560, 1280), back)
         banner.paste(film(art, paper), (480, 140))
-        banner.save(f"{HERE}/banner-{paper}.png", optimize=True)
+        # 24 pixels at the 838 that GitHub shows a README image.
+        rounded(banner, 73).save(f"{HERE}/banner-{paper}.png", optimize=True)
         if paper == "dark":
             banner.resize((1280, 640), Image.LANCZOS).save(f"{HERE}/social.png", optimize=True)
     square = np.pad(art, ((50, 50), (0, 0)))[:, 250:1350]
