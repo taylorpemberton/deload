@@ -339,6 +339,65 @@ class DeloadTests(unittest.TestCase):
         for text in ("a.py: sessions: KeyError", "b.py: KeyError", "c.py: ", "\nRefresh"):
             self.assertIn(text, menu)
 
+    def quiet(self, mins, old=True, **config):
+        """The worktree's session was last active this many minutes ago, and its processes are old."""
+        at = time.time() - mins * 60
+        self.load(addons={"s": f"def sessions(app):\n    return {{{self.tree!r}: {{'title': 'Task', 'at': {at}}}}}\n"}, **config)
+        if old:
+            self.lb.minutes = lambda etime: 999
+
+    def picks(self):
+        app, _, rows, _ = self.lb.gather()
+        return [(p["verb"], p["key"]) for p in self.lb.quick_picks(app, rows) if p["key"] == self.tree]
+
+    def test_quick_ranks_by_how_long_a_worktree_was_quiet(self):
+        self.server()
+        for mins, want in ((2, []), (30, [("pause", self.tree)]), (90, [("stop", self.tree)])):
+            self.quiet(mins)
+            self.assertEqual(self.picks(), want)
+        self.assertIn("✕ Task · quiet 1h", self.menu())
+        self.quiet(90, old=False)
+        self.assertEqual(self.picks(), [], "work that just began is in use")
+
+    def test_quick_skips_a_push_and_a_test_run_in_docker(self):
+        self.quiet(90)
+        self.fake_docker(f"feature\t{self.tree}\tTrue\trunning\n")
+        self.server()
+        self.assertEqual(self.picks(), [])
+        self.quiet(90)
+        self.push()
+        self.assertEqual(self.picks(), [])
+
+    def test_quick_click_pauses_resumes_and_checks_again(self):
+        server = self.server()
+        self.quiet(30)
+        self.lb.main(["quick", "pause", self.tree])
+        self.assertTrue(self.state(server).startswith("T"))
+        self.assertEqual(self.picks(), [("resume", self.tree)])
+        self.lb.main(["quick", "resume", self.tree])
+        self.assertFalse(self.state(server).startswith("T"))
+        self.quiet(1)
+        self.lb.main(["quick", "stop", self.tree])
+        self.assertIn("Left it alone", self.said[-1])
+        self.assertIsNone(server.poll())
+
+    def test_only_an_old_idle_job_is_hanging(self):
+        self.load(waiting=["my-queue"])
+
+        def found(*rows):
+            procs = {p.pid: p for p in (self.lb.Proc(row) for row in rows)}
+            return [p.pid for p, _ in self.lb.hanging(procs)]
+
+        self.assertEqual(found("5 1 S 0.0 9 45:00 node /x/jest"), [5])
+        self.assertEqual(found("5 1 S 0.0 9 01-00:00:00 node /x/jest"), [5])
+        self.assertEqual(found("5 1 S 0.0 9 05:00 node /x/jest"), [])
+        self.assertEqual(found("5 1 S 0.0 9 45:00 node /x/jest", "6 5 R 90.0 9 45:00 node worker.js"), [])
+        self.assertEqual(found("5 1 S 0.0 9 45:00 node /x/jest --watch"), [])
+        self.assertEqual(found("5 1 T 0.0 9 45:00 node /x/jest"), [])
+        self.assertEqual(found("5 1 S 0.0 9 45:00 docker compose run app manage.py test"), [])
+        self.assertEqual(found("5 1 S 0.0 9 45:00 python3 my-queue jest"), [])
+        self.assertEqual(found("4 1 S 0.0 9 45:00 git push", "5 4 S 0.0 9 45:00 node /x/jest"), [])
+
     def test_the_examples_load(self):
         examples = {}
         for name in ("ports", "template"):

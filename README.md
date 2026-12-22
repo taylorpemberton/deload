@@ -9,6 +9,12 @@ It is for people who run several Claude Code, Codex, or Cursor sessions at once 
 ```
 🟡 71%
 CPU 71% · load 24
+Stop first (2), click to stop
+✕ Tests, Search filters · hanging 38m
+✕ Old landing page · quiet 3h · 6% · 1.2 GB
+Stop all 2
+Pause for now (1), click to pause
+⏸ Fix login bug · quiet 25m · 4%
 Top apps                         ›
 Jobs (2)
   Push · Checkout redesign · 3m  ›  Cancel this push…
@@ -21,6 +27,16 @@ Idle (12)                        ›  Remove worktree…
 ```
 
 `●` an agent was active in the last 15 minutes. `○` something is running, with no recent session. `⏸` paused.
+
+## Stop first, pause for now
+
+The top of the menu ranks what to clear. Open it, click a row, and it is done.
+
+- **Stop first** lists hanging jobs, then worktrees with no session activity for an hour, by CPU and memory. A job hangs when it is over 20 minutes old and uses no CPU.
+- **Pause for now** lists worktrees that went quiet 15 to 60 minutes ago.
+- **Paused** brings one back.
+
+A push, a test run in Docker, and a worktree with a recent session or newly started work never show here. Each click checks again before it acts.
 
 ## Install
 
@@ -66,7 +82,9 @@ This writes `~/.config/deload/config.json`. Every setting is optional. A misspel
 | `protected_stacks` | Docker Compose projects no button may touch. |
 | `simulator_limit` | Warn above this many open iOS simulators. |
 | `check_open_prs` | Ask GitHub before a remove. Needs the `gh` tool. |
-| `live_minutes`, `name_width`, `hide` | How it looks. `hide` takes `apps`, `jobs`, and `idle`. |
+| `stale_minutes`, `hang_minutes` | When a quiet worktree or an idle job moves to Stop first. |
+| `waiting` | Patterns for commands that wait in a queue, so they don't count as hanging. |
+| `live_minutes`, `name_width`, `hide` | How it looks. `hide` takes `quick`, `apps`, `jobs`, and `idle`. |
 
 A command is a label and the words to run. `{path}`, `{branch}`, and `{name}` are filled in:
 

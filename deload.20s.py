@@ -15,6 +15,7 @@ cheap: one ps, one lsof, at most one docker ps. With arguments it does what a me
   pause|resume|stop|remove <worktree>
   cancel <pid> <check>
   close-sim <udid>
+  quick stop|pause|resume <key or all>      act on the ranked list at the top
   init                       write a starter settings file
 
 Settings: ~/.config/deload/config.json    Add-ons: ~/.config/deload/addons/*.py
@@ -49,6 +50,12 @@ DEFAULTS = {
     "repos": ["~/projects/*", "~/code/*", "~/src/*", "~/dev/*", "~/Developer/*"],
     "name_width": 26,
     "live_minutes": 15,
+    # A worktree this long without a session moves from "Pause for now" to "Stop first".
+    "stale_minutes": 60,
+    # A test, build, type check or lint this old that uses no CPU counts as hanging.
+    "hang_minutes": 20,
+    # Patterns for commands that wait their turn, so an idle one is not called hanging.
+    "waiting": [],
     "check_open_prs": True,
     # Warn above this many open iOS simulators. 0 never warns.
     "simulator_limit": 0,
@@ -70,7 +77,7 @@ DEFAULTS = {
     "jobs": ["Xcode build", "tests"],
     # Your own menu items. See the README.
     "commands": [],
-    # Sections to leave out: apps, jobs, idle.
+    # Sections to leave out: quick, apps, jobs, idle.
     "hide": [],
 }
 
@@ -114,7 +121,7 @@ def load_config():
         config["kinds"] = {k: v for k, v in kinds.items() if v}
         if not all(isinstance(c.get("label"), str) and c.get("run") for c in config["commands"]):
             raise ValueError("each command needs a label and a run list")
-        for pattern in [*config["kinds"].values(), *config["protected"]]:
+        for pattern in [*config["kinds"].values(), *config["protected"], *config["waiting"]]:
             re.compile(pattern)
     except FileNotFoundError:
         pass
@@ -495,6 +502,18 @@ def short_age(etime):
     return f"{hours}h" if hours else f"{parts[-2]}m"
 
 
+def minutes(etime):
+    days, _, clock = etime.rpartition("-")
+    total = 0
+    for part in clock.split(":"):
+        total = total * 60 + int(part)
+    return int(days or 0) * 1440 + total / 60
+
+
+def span(mins):
+    return f"{int(mins // 1440)}d" if mins >= 1440 else f"{int(mins // 60)}h" if mins >= 60 else f"{int(mins)}m"
+
+
 def app_name(args):
     if "OrbStack" in args or "com.docker" in args:
         return "Docker"
@@ -547,6 +566,103 @@ def gather():
     return app, loaded, rows, sims
 
 
+def top_of_kind(p, procs):
+    """False for a test worker and the like, whose parent is the same kind of job."""
+    parent = procs.get(p.ppid)
+    return not parent or parent.kind != p.kind or bool(SHELL.match(parent.args))
+
+
+def hanging(procs):
+    """(process, minutes) for each job that is old and does nothing."""
+    pushing, found = push_pids(procs), []
+    kinds = {*CONFIG["jobs"], "tests", "type check", "lint"}
+    for p in procs.values():
+        if p.kind not in kinds or p.pid in pushing or SHELL.match(p.args) or minutes(p.age) < CONFIG["hang_minutes"]:
+            continue
+        if off_limits(p, procs) or not top_of_kind(p, procs):
+            continue
+        family = with_children([p], procs).values()
+        parents = {q.ppid for q in family}
+        if (
+            sum(q.cpu for q in family) < 1 and not any(q.paused for q in family)
+            # A job in a container uses its CPU there. A watcher is idle by design.
+            and not any(re.search(r"\bdocker\b|--watch|\s-w\b", q.args) for q in family)
+            and not any(q.pid not in parents and any(re.search(w, q.args) for w in CONFIG["waiting"]) for q in family)
+        ):
+            found.append((p, minutes(p.age)))
+    return found
+
+
+def quick_picks(app, rows):
+    """What to stop, pause or resume, most useful first. Work in progress never shows up here."""
+    now, picks, names = time.time(), [], {r["tree"]: r["name"] for r in rows}
+
+    def add(verb, key, name, why, act, cpu=0.0, mb=0.0, first=False):
+        picks.append({"verb": verb, "key": key, "name": name, "why": why, "act": act, "rank": (not first, -round(cpu / CORES), -mb)})
+
+    for p, mins in hanging(app.procs):
+        name = f"{p.kind[0].upper() + p.kind[1:]}, {names.get(p.tree, 'no worktree')}"
+        add("stop", f"{p.pid}:{p.check}", name, f"hanging {span(mins)}", (cancel, str(p.pid), p.check), first=True)
+    for row in rows:
+        tree, mine = row["tree"], row["mine"]
+        if row["paused"]:
+            add("resume", tree, row["name"], "paused", (signal_tree, tree, "resume"))
+            continue
+        if row["live"] or row["pushing"] or any(s["oneoff"] for s in row["stacks"].values()):
+            continue
+        session, pids = row["session"], {p.pid for p in mine}
+        # Work that began a moment ago is in use, whoever began it. Its helpers can restart, so skip those.
+        youngest = min((minutes(p.age) for p in mine if p.ppid not in pids), default=float("inf"))
+        if youngest < CONFIG["live_minutes"]:
+            continue
+        if session and session["at"]:
+            quiet = min((now - session["at"]) / 60, youngest)
+            verb, why = "stop" if quiet >= CONFIG["stale_minutes"] else "pause", f"quiet {span(quiet)}"
+        elif mine and not any(p.tree == tree and AGENT.search(p.args) for p in app.procs.values()):
+            # Nothing says when someone last used it, so never suggest more than a pause.
+            verb, why = "pause", f"up {span(youngest)}"
+            if youngest < CONFIG["stale_minutes"]:
+                continue
+        else:
+            continue
+        if mine or row["stacks"]:
+            cpu = sum(p.cpu for p in mine)
+            size = f" · {row['mb'] / 1024:.1f} GB" if row["mb"] >= 512 else ""
+            add(verb, tree, row["name"], f"{why} · {cpu / CORES:.0f}%{size}", (signal_tree, tree, verb), cpu, row["mb"])
+        if verb == "stop":
+            for sim in row["sims"]:
+                add("stop", sim["udid"], f"Simulator, {row['name']}", why, (close_sim, sim["udid"]), sim["cpu"])
+    return sorted(picks, key=lambda pick: pick["rank"])
+
+
+def quick_section(app, rows, width):
+    picks = quick_picks(app, rows)
+    print("---")
+    if not picks:
+        return item("Nothing to stop or pause", color="gray")
+    for verb, title, mark, every in (
+        ("stop", "Stop first", "✕", "Stop all"), ("pause", "Pause for now", "⏸", "Pause all"), ("resume", "Paused", "▶", "Resume all"),
+    ):
+        mine = [pick for pick in picks if pick["verb"] == verb]
+        if mine:
+            header(f"{title} ({len(mine)}), click to {verb}")
+        for pick in mine[:5]:
+            item(f"{mark} {clean(pick['name'], width)} · {pick['why']}", 0, ("quick", verb, pick["key"]))
+        if len(mine) > 1:
+            item(f"{every} {len(mine)}", 0, ("quick", verb, "all"))
+
+
+def quick(verb, key):
+    """Ranks again first, so a row from an old menu never touches work that has started since."""
+    app, _, rows, _ = gather()
+    picks = [pick for pick in quick_picks(app, rows) if pick["verb"] == verb and key in ("all", pick["key"])]
+    if not picks:
+        return notify("Left it alone. It is in use again, or already gone.")
+    for pick in picks:
+        action, *args = pick["act"]
+        action(*args)
+
+
 def menu():
     app, loaded, rows, sims = gather()
     procs, width, hide, now = app.procs, CONFIG["name_width"], CONFIG["hide"], time.time()
@@ -561,6 +677,9 @@ def menu():
     item(f"CPU {used:.0f}% · load {load:.0f}")
     if pressure > 1:
         item("Memory is tight" if pressure == 2 else "Memory is full", color="red")
+    if "quick" not in hide:
+        quick_section(app, rows, width)
+        print("---")
     if "apps" not in hide:
         apps_section(procs)
     if "jobs" not in hide:
@@ -606,8 +725,7 @@ def jobs_section(procs, names, rows, sims, width):
         if re.match(r"^\S*git\b", p.args) and is_push(p.args):
             jobs.append(("Push", p))
         elif p.kind in CONFIG["jobs"] and not SHELL.match(p.args) and not off_limits(p, procs):
-            parent = procs.get(p.ppid)
-            if not parent or parent.kind != p.kind or SHELL.match(parent.args):  # Not each test worker.
+            if top_of_kind(p, procs):
                 jobs.append((p.kind[0].upper() + p.kind[1:], p))
     if jobs or sims:
         print("---")
@@ -892,7 +1010,7 @@ def init():
 
 ACTIONS = {
     "pause": (signal_tree, 1), "resume": (signal_tree, 1), "stop": (signal_tree, 1), "remove": (remove, 1),
-    "cancel": (cancel, 2), "close-sim": (close_sim, 1), "init": (init, 0),
+    "cancel": (cancel, 2), "close-sim": (close_sim, 1), "quick": (quick, 2), "init": (init, 0),
 }
 
 
