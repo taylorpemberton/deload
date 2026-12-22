@@ -8,25 +8,7 @@ A Mac menu bar app for git worktrees. See which worktree or coding agent session
 
 It's for people who run several Claude Code, Codex, or Cursor sessions at once and wonder why the Mac is slow.
 
-```
-🟡 71%
-CPU 71% · load 24
-Stop first (2), click to stop
-✕ Tests, Search filters · hanging 38m
-✕ Old landing page · quiet 3h · 6% · 1.2 GB
-Stop all 2
-Pause for now (1), click to pause
-⏸ Fix login bug · quiet 25m · 4%
-Top apps                         ›
-Jobs (2)
-  Push · Checkout redesign · 3m  ›  Cancel this push…
-  Tests · Search filters · 1m    ›  Cancel this job
-In use (3)
-  ● Checkout redesign · 34%      ›  Pause
-  ● Search filters · 22%         ›  Stop servers and tests
-  ⏸ Fix login bug · 0%           ›  Resume
-Idle (12)                        ›  Remove worktree…
-```
+<img src="brand/menu.png" width="600" alt="The Deload menu with made-up names. It lists what to stop first, what to pause, running jobs, and each worktree with its share of the CPU. The side menu of a push offers Open pull request, Push --no-verify, and Cancel this push.">
 
 `●` an agent was active in the last 15 minutes. `○` something is running, with no recent session. `⏸` paused. The side menu says the same in words.
 
@@ -41,6 +23,12 @@ The top of the menu ranks what to clear. Click a row to act on it.
 - **Paused** brings one back.
 
 A push, a test run in Docker, and a worktree with a recent session or newly started work never show here. Each click checks again before it acts.
+
+## Pushes and pull requests
+
+- **Open pull request** opens the branch's pull request in your browser. If there is none, it opens GitHub's page to start one. Needs the `gh` tool.
+- **Push --no-verify** cancels a running push and sends it again without its pre-push hook. It asks first and shows the exact command. The tests and lint in that hook do not run.
+- **Cancel this push** ends it. Your commits stay on your Mac.
 
 ## Install
 
@@ -61,7 +49,7 @@ It's one Python file with no packages to install, and it uses the Python that co
 
 - **Coding agents and their helpers**, such as MCP servers. What an agent starts through a shell, such as a dev server, can still be stopped.
 - **Terminal tabs, editors, tmux, ssh, and macOS itself.**
-- **A `git push`.** Pause and stop skip it. Cancel ends it, after asking.
+- **A `git push`.** Pause and stop skip it. Only its own side menu can end it, after asking.
 - **Docker stacks you protect** in the settings.
 
 **Remove** asks first. It refuses when an agent is open, a pull request is open, files are uncommitted, something is running, or another worktree is inside it. It also refuses when it can't check one of these. The branch and its commits stay. Files that Git ignores, such as `.env`, are deleted with the folder.

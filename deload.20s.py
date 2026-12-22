@@ -14,6 +14,8 @@ cheap: one ps, one lsof, at most one docker ps. With arguments it does what a me
 
   pause|resume|stop|remove <worktree>
   cancel <pid> <check>
+  push-unchecked <pid> <check>              cancel a push, then repeat it with --no-verify
+  pr <worktree> <branch>                    open its pull request in the browser
   close-sim <udid>
   quick stop|pause|resume <key or all>      act on the ranked list at the top
   init                       write a starter settings file
@@ -21,7 +23,7 @@ cheap: one ps, one lsof, at most one docker ps. With arguments it does what a me
 Settings: ~/.config/deload/config.json    Add-ons: ~/.config/deload/addons/*.py
 
 It never signals a coding agent or an agent's own helpers. Pause and stop also skip a
-`git push`, whose hooks would fail. Only `cancel` ends a push, and it asks first."""
+`git push`, whose hooks would fail. Only `cancel` and `push-unchecked` end a push, and both ask first."""
 
 import fcntl
 import glob
@@ -36,6 +38,7 @@ import subprocess
 import sys
 import time
 import zlib
+from urllib.parse import quote
 
 HOME = os.path.expanduser("~")
 CONFIG_DIR = os.environ.get("DELOAD_CONFIG") or f"{HOME}/.config/deload"
@@ -102,6 +105,8 @@ OFF_LIMITS = re.compile(
 )
 MACOS = re.compile(r"^(/System/|/usr/libexec/|/usr/sbin/|/sbin/|/Applications/(?!Xcode[^/]*\.app/Contents/Developer/))|OrbStack|com\.docker")
 PUSH_IN_FOLDER = re.compile(r"^(?:\S*/)?git(?: -c \S+| --\S+)* -C (/.+?)(?: -[cC] \S+| --?\S+)* push\b")
+PUSH_TO = re.compile(r"\bpush\b.*\s\+?[^\s:@]+:(?!/)(?:refs/heads/)?([^\s:]+)")
+PUSH_WORDS = re.compile(r"^(?:\S*/)?git(?: -[cC] \S+| --?\S+)* push\b(.*)$")
 PUSH = re.compile(r"^(?:\S*/)?git(?: -[cC] \S+| --?\S+)* push\b|^\S*sh \S*pre-push(?:\s|$)")
 SHELL = re.compile(r"^-?(?:\S*/)?(?:zsh|bash|sh|fish)(?:\s|$)")
 # A shell with nothing to run is a terminal tab.
@@ -581,7 +586,7 @@ def gather():
             "name": session["title"] if session and session.get("title") and not is_main else name,
             "live": bool(session and now - session["at"] < CONFIG["live_minutes"] * 60),
             "stacks": stacks_of(tree, found), "sims": [s for s in sims if name in s["name"]],
-            "pushing": tree in pushing, "mb": sum(p.mb for p in mine),
+            "github": "github" in read(f"{info['main']}/.git/config"), "pushing": tree in pushing, "mb": sum(p.mb for p in mine),
         }
         row["cpu"] = sum(p.cpu for p in mine) + sum(s["cpu"] for s in row["sims"])
         row["paused"] = any(p.paused for p in mine) or any(s["paused"] for s in row["stacks"].values())
@@ -768,6 +773,13 @@ def jobs_section(procs, names, rows, sims, width):
         header(f"Jobs ({len(jobs)})")
     for name, p in jobs:
         item(f"{name} · {clean(names.get(p.tree, 'no worktree'), width)} · {short_age(p.age)}")
+        row = next((r for r in rows if r["tree"] == p.tree), None)
+        if name == "Push" and row:
+            # `git push origin HEAD:other` goes to a branch with another name.
+            to = PUSH_TO.search(p.args)
+            pr_item(row, 1, to.group(1) if to else row["branch"])
+            if PUSH_WORDS.match(p.args) and "--no-verify" not in p.args:
+                item("Push --no-verify…", 1, ("push-unchecked", str(p.pid), p.check))
         item("Cancel this push…" if name == "Push" else "Cancel this job", 1, ("cancel", str(p.pid), p.check))
     if CONFIG["simulator_limit"] and len(sims) > CONFIG["simulator_limit"]:
         item(f"⚠️ {len(sims)} simulators open, limit {CONFIG['simulator_limit']}", color=RED)
@@ -775,6 +787,11 @@ def jobs_section(procs, names, rows, sims, width):
         owner = next((r["name"] for r in rows if sim in r["sims"]), sim["name"])
         item(f"Simulator · {clean(owner, width)}")
         item("Close this simulator", 1, ("close-sim", sim["udid"]))
+
+
+def pr_item(row, depth, branch):
+    if branch and row["github"]:
+        item("Open pull request", depth, ("pr", row["tree"], branch))
 
 
 def process_item(p, depth, where=""):
@@ -802,6 +819,7 @@ def details(row, depth, app, loaded, width):
             process_item(p, depth + 1)
     addon_rows(loaded, "worktree", depth, app, tree)
     item("Open in Finder", depth, bash="/usr/bin/open", param1=tree, terminal="false")
+    pr_item(row, depth, row["branch"])
     command_items("worktree", tree, depth)
     if mine or row["stacks"]:
         item("Resume", depth, ("resume", tree)) if row["paused"] else item("Pause", depth, ("pause", tree))
@@ -821,6 +839,13 @@ def notify(text):
     print(text)
     if not DRY:
         sh("osascript", "-e", f'display notification {quoted(text)} with title "Deload"')
+
+
+def tell(text):
+    """For a click that should have opened something. macOS can hide a notification, so this is a dialog."""
+    print(text)
+    if not DRY:
+        sh("osascript", "-e", f'display dialog {quoted(text)} with title "Deload" buttons {{"OK"}} default button "OK"', timeout=600)
 
 
 def confirm(text, button):
@@ -859,7 +884,12 @@ def end(mine):
     return count
 
 
-def cancel(pid, check):
+def push_unchecked(pid, check):
+    """Cancel a push, then send the same one without its pre-push hook."""
+    return cancel(pid, check, unchecked=True)
+
+
+def cancel(pid, check, unchecked=False):
     """End one process and what it started."""
     procs, trees = snapshot()
     p = procs.get(int(pid))
@@ -869,9 +899,18 @@ def cancel(pid, check):
         return notify("Kept it. It belongs to a coding agent or to macOS.")
     where = os.path.basename(p.tree) if p.tree else "no worktree"
     pushing = p.pid in push_pids(procs)
-    if pushing and not DRY and not confirm(
-        f"Cancel the push from {where}?\n\nNothing reaches the server. Your commits stay on this Mac.", "Cancel push"
-    ):
+    text, button = f"Cancel the push from {where}?\n\nNothing reaches the server. Your commits stay on this Mac.", "Cancel push"
+    if unchecked:
+        words = PUSH_WORDS.match(p.args)
+        if not words or not p.tree:
+            return notify("Deload can't repeat that push. Nothing changed.")
+        again = ["git", "-C", p.tree, "push", "--no-verify", *words.group(1).split()]
+        text = (
+            f"Push {where} with --no-verify?\n\nThis cancels the push and runs it again, so the tests and lint "
+            f"in its pre-push hook are skipped:\n\ngit push {' '.join(again[4:])}"
+        )
+        button = "Push --no-verify"
+    if pushing and not DRY and not confirm(text, button):
         return None
     if pushing and not DRY:
         # Looked up again: the dialog can sit open while the push ends and its pids go to others.
@@ -891,7 +930,16 @@ def cancel(pid, check):
             left = sh("docker", "ps", "-q", "--filter", f"{label}project={project}", "--filter", f"{label}oneoff=True").stdout.split()
             if left:
                 sh("docker", "stop", *left, timeout=60)
-    notify(f"Canceled in {where}: {count} processes.")
+    if not unchecked:
+        return notify(f"Canceled in {where}: {count} processes.")
+    if DRY:
+        return print("would run " + " ".join(again))
+    result = sh(*again, timeout=600)
+    # Git prints a line of advice after the reason, so look for the reason.
+    lines = [line for line in result.stderr.splitlines() if re.search(r"rejected|fatal|error", line)] or [result.stderr.strip()]
+    if result.returncode:
+        return tell(f"The push from {where} failed: {lines[0].strip()[:200]}")
+    notify(f"Pushed {where} with --no-verify.")
 
 
 def signal_tree(tree, verb):
@@ -920,6 +968,32 @@ def signal_tree(tree, verb):
     elif failed:
         kept += f" Docker could not {verb} {', '.join(failed)}."
     notify(f"{done} {name}: {count} processes.{kept}")
+
+
+def view_pr(tree, branch):
+    """Open the branch's pull request in the browser, or GitHub's page to start one. Creates nothing itself."""
+    def gh(*args):
+        return sh("gh", *args, timeout=60, cwd=tree)
+
+    if tree not in worktrees():
+        return tell("That worktree is gone.")
+    found = gh("pr", "view", branch, "--json", "url", "--jq", ".url")
+    url = found.stdout.strip()
+    if found.returncode:
+        if "no pull requests found" not in found.stderr:
+            return tell("The gh tool could not look up the pull request. Check that it is installed and signed in.")
+        repo = gh("repo", "view", "--json", "url,defaultBranchRef", "--jq", ".url, .defaultBranchRef.name").stdout.split()
+        if len(repo) != 2:
+            return tell("GitHub did not answer. Try again.")
+        if branch == repo[1]:
+            return tell(f"{branch} is the default branch, so it has no pull request.")
+        name = quote(branch)
+        if gh("api", f"repos/{{owner}}/{{repo}}/git/ref/heads/{name}").returncode:
+            return tell(f"{branch} is not on GitHub yet. If a push is running, wait for it to end, then try again.")
+        url = f"{repo[0]}/compare/{name}?expand=1"
+    if DRY:
+        return print(f"would open {url}")
+    sh("open", url)
 
 
 def open_pr(tree, branch):
@@ -1048,7 +1122,7 @@ def init():
 
 ACTIONS = {
     "pause": (signal_tree, 1), "resume": (signal_tree, 1), "stop": (signal_tree, 1), "remove": (remove, 1),
-    "cancel": (cancel, 2), "close-sim": (close_sim, 1), "quick": (quick, 2), "init": (init, 0),
+    "cancel": (cancel, 2), "pr": (view_pr, 2), "push-unchecked": (push_unchecked, 2), "close-sim": (close_sim, 1), "quick": (quick, 2), "init": (init, 0),
 }
 
 

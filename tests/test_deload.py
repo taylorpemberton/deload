@@ -47,7 +47,7 @@ class DeloadTests(unittest.TestCase):
         self.lb = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.lb)
         self.said, self.asked, self.answer = [], [], False
-        self.lb.notify = self.said.append
+        self.lb.notify = self.lb.tell = self.said.append
         self.lb.confirm = lambda text, button: (self.asked.append(text), self.answer)[1]
         self.lb.CLAUDE_LOGS = f"{self.base}/logs"
         self.lb.CLAUDE_SESSIONS, self.lb.CACHE = f"{self.base}/none", f"{self.base}/cache/s.json"
@@ -315,6 +315,78 @@ class DeloadTests(unittest.TestCase):
         self.lb.confirm = confirm
         self.lb.cancel(str(push.pid), check)
         self.assertEqual((self.said[-1], sent), ("That job already finished.", []))
+
+    def slow_push(self):
+        """A real push to a local repo, held open by its hook."""
+        git(self.base, "init", "-q", "--bare", f"{self.base}/far.git")
+        git(self.repo, "remote", "add", "origin", f"{self.base}/far.git")
+        hook = f"{self.repo}/.git/hooks/pre-push"
+        os.makedirs(os.path.dirname(hook), exist_ok=True)
+        with open(hook, "w") as f:
+            f.write("#!/bin/sh\nsleep 60\n")
+        os.chmod(hook, 0o755)
+        return self.start("git", "push", "origin", "HEAD:other")
+
+    def far_branches(self):
+        return subprocess.run(["git", "-C", f"{self.base}/far.git", "branch"], capture_output=True, text=True).stdout.split()
+
+    def test_push_no_verify_asks_then_sends_the_same_push(self):
+        push = self.slow_push()
+        check = self.proc(push.pid).check
+        self.assertIn("Push --no-verify…", self.menu())
+        self.lb.push_unchecked(str(push.pid), check)
+        self.assertIsNone(push.poll())
+        self.assertIn("--no-verify origin HEAD:other", self.asked[-1])
+        self.assertEqual(self.far_branches(), [])
+        self.answer = True
+        self.lb.push_unchecked(str(push.pid), check)
+        self.assertIsNotNone(push.wait(5))
+        self.assertEqual(self.far_branches(), ["other"])
+        self.assertIn("with --no-verify", self.said[-1])
+
+    def test_a_push_it_cannot_repeat_is_left_alone(self):
+        push = self.push()
+        self.answer = True
+        self.lb.push_unchecked(str(push.pid), self.proc(push.pid).check)
+        self.assertIsNone(push.poll())
+        self.assertIn("Nothing changed", self.said[-1])
+
+    def test_open_pull_request_finds_it_or_starts_one(self):
+        self.assertNotIn("Open pull request", self.menu())
+        git(self.repo, "remote", "add", "origin", "https://github.com/example/none.git")
+        self.assertIn("Open pull request", self.menu())
+        real, opened, on_github = self.lb.sh, [], [True]
+
+        def fake(*a, **k):
+            done = lambda code, out="", err="": subprocess.CompletedProcess(a, code, out, err)
+            if a[0] == "open":
+                return opened.append(a[1]) or done(0)
+            if a[:3] == ("gh", "pr", "view"):
+                return done(0, "https://github.com/example/none/pull/7\n") if a[3] == "has-one" else done(1, "", 'no pull requests found for branch "x"')
+            if a[:3] == ("gh", "repo", "view"):
+                return done(0, "https://github.com/example/none\nmain\n")
+            if a[:2] == ("gh", "api"):
+                return done(0 if on_github[0] else 1)
+            return real(*a, **k)
+
+        self.lb.sh = fake
+        self.lb.view_pr(self.tree, "has-one")
+        self.lb.view_pr(self.tree, "me/feature")
+        self.assertEqual(opened, ["https://github.com/example/none/pull/7", "https://github.com/example/none/compare/me/feature?expand=1"])
+        self.lb.view_pr(self.tree, "main")
+        self.assertIn("default branch", self.said[-1])
+        on_github[0] = False
+        self.lb.view_pr(self.tree, "feature")
+        self.assertIn("not on GitHub yet", self.said[-1])
+        self.assertEqual(len(opened), 2)
+
+    def test_a_push_to_another_name_opens_that_branch(self):
+        find = lambda args: (self.lb.PUSH_TO.search(args) or [None, None])[1]
+        self.assertEqual(find("git push -u origin HEAD:me/feature"), "me/feature")
+        self.assertEqual(find("git push origin +HEAD:refs/heads/x"), "x")
+        self.assertIsNone(find("git push -u origin HEAD"))
+        self.assertIsNone(find("git push git@github.com:me/app.git"))
+        self.assertIsNone(find("git push https://github.com/me/app.git main"))
 
     def test_a_stack_in_a_subfolder_belongs_to_its_worktree_and_failures_show(self):
         os.makedirs(f"{self.tree}/docker")
