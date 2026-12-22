@@ -4,9 +4,9 @@
 
 **Take the load off your Mac.**
 
-A Mac menu bar app for git worktrees. See which worktree or coding agent session is using your CPU, then pause it, stop it, or remove it.
+A Mac menu bar app for git worktrees. See which worktree or coding agent session is using your CPU, then pause, stop, or remove it.
 
-It is for people who run several Claude Code, Codex, or Cursor sessions at once and wonder why the Mac is slow.
+It's for people who run several Claude Code, Codex, or Cursor sessions at once and wonder why the Mac is slow.
 
 ```
 🟡 71%
@@ -30,11 +30,11 @@ Idle (12)                        ›  Remove worktree…
 
 `●` an agent was active in the last 15 minutes. `○` something is running, with no recent session. `⏸` paused. The side menu says the same in words.
 
-When the dot is about memory or load and not CPU, the menu bar says so: `🔴 40% memory`.
+When the dot is about memory or load instead of CPU, the menu bar says so: `🔴 40% memory`.
 
 ## Stop first, pause for now
 
-The top of the menu ranks what to clear. Open it, click a row, and it is done.
+The top of the menu ranks what to clear. Click a row to act on it.
 
 - **Stop first** lists hanging jobs, then worktrees with no session activity for an hour, by CPU and memory. A job hangs when it is over 20 minutes old and uses no CPU.
 - **Pause for now** lists worktrees that went quiet 15 to 60 minutes ago.
@@ -55,11 +55,11 @@ Open SwiftBar and pick a plugin folder when it asks. Then link the script into t
 ln -s ~/deload/deload.20s.py "$(defaults read com.ameba.SwiftBar PluginDirectory)/"
 ```
 
-It is one Python file with no packages to install. It uses the Python that comes with Apple's Command Line Tools. The `20s` in the file name is how often it runs.
+It's one Python file with no packages to install, and it uses the Python that comes with Apple's Command Line Tools. The `20s` in the file name is how often it runs.
 
 ## What it will not touch
 
-- **Coding agents and their helpers**, such as MCP servers. What an agent starts through a shell, such as a dev server, is fair game.
+- **Coding agents and their helpers**, such as MCP servers. What an agent starts through a shell, such as a dev server, can still be stopped.
 - **Terminal tabs, editors, tmux, ssh, and macOS itself.**
 - **A `git push`.** Pause and stop skip it. Cancel ends it, after asking.
 - **Docker stacks you protect** in the settings.

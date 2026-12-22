@@ -1,6 +1,6 @@
 # Deload brand
 
-Three weight plates on a bar, each lighter than the last. The load comes off.
+Three weight plates on a bar, each lighter than the last, as the load comes off.
 
 | File | Use |
 | --- | --- |
@@ -12,7 +12,7 @@ Three weight plates on a bar, each lighter than the last. The load comes off.
 
 - **Color:** black, white, and the grays between. The only color is the status dot in the menu: 🟢 🟡 🔴.
 - **Type:** set by hand, so the images carry none.
-- **Space:** one object, then nothing. Leave plenty of it.
+- **Space:** one object with plenty of empty space around it.
 - **Voice:** short and plain. "Take the load off your Mac."
 
-The x-ray look is inspired by [Eli Rousso](https://x.com/elirousso). The images are drawn by [render.py](render.py), so they can be changed and made again.
+The x-ray look is inspired by [Eli Rousso](https://x.com/elirousso). [render.py](render.py) draws the images. Edit it to change them.
