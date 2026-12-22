@@ -1,7 +1,4 @@
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="brand/banner-dark.png">
-  <img src="brand/banner-light.png" alt="Three see-through weight plates on a bar">
-</picture>
+![Three see-through weight plates on a bar](brand/banner-dark.png)
 
 # Deload
 

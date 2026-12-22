@@ -4,7 +4,8 @@ Three weight plates on a bar, each lighter than the last. The load comes off.
 
 | File | Use |
 | --- | --- |
-| `banner-dark.png`, `banner-light.png` | Top of the README |
+| `banner-dark.png` | Top of the README, in both GitHub themes |
+| `banner-light.png` | Anywhere that has to be white |
 | `social.png` | GitHub's social preview, 1280 × 640 |
 | `icon.png` | App icon and avatar |
 | `mark.svg` | 32 pixels and smaller |
