@@ -10,7 +10,7 @@ One weight plate, half in the dark, as the load comes off.
 | `mark.svg` | 32 pixels and smaller |
 | `homage/` | The same art in 16:9, for posts |
 
-- **Color:** black, white, and the grays between. The only color is the status dot in the menu: 🟢 🟡 🔴.
+- **Color:** black, white, and the grays between. The only colors are in the menu: the status dot (🟢 🟡 🔴) and the green part of the load bar.
 - **Type:** set by hand, so the logo carries none.
 - **Space:** one object with plenty of empty space around it.
 - **Voice:** short and plain. "Take the load off your Mac."

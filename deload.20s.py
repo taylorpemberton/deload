@@ -5,6 +5,8 @@
 # <xbar.desc>See what every git worktree is doing to your Mac. Pause it, stop it, or remove it.</xbar.desc>
 # <xbar.dependencies>python3</xbar.dependencies>
 # <swiftbar.hideAbout>true</swiftbar.hideAbout>
+# <swiftbar.hideLastUpdated>true</swiftbar.hideLastUpdated>
+# <swiftbar.hideSwiftBar>true</swiftbar.hideSwiftBar>
 # <swiftbar.hideRunInTerminal>true</swiftbar.hideRunInTerminal>
 # <swiftbar.hideDisablePlugin>true</swiftbar.hideDisablePlugin>
 """A SwiftBar menu of git worktrees, the processes each one runs, and background jobs.
@@ -25,15 +27,19 @@ Settings: ~/.config/deload/config.json    Add-ons: ~/.config/deload/addons/*.py
 It never signals a coding agent or an agent's own helpers. Pause and stop also skip a
 `git push`, whose hooks would fail. Only `cancel` and `push-unchecked` end a push, and both ask first."""
 
+import base64
+import contextlib
 import fcntl
 import glob
 import importlib.util
+import io
 import json
 import os
 import plistlib
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -56,7 +62,7 @@ DEFAULTS = {
     "repos": ["~/projects/*", "~/code/*", "~/src/*", "~/dev/*", "~/Developer/*"],
     "name_width": 26,
     "live_minutes": 15,
-    # A worktree this long without a session moves from "Pause for now" to "Stop first".
+    # A worktree this long without a session moves from "Worth pausing" to "Worth stopping".
     "stale_minutes": 60,
     # A test, build, type check or lint this old that uses no CPU counts as hanging.
     "hang_minutes": 20,
@@ -83,8 +89,10 @@ DEFAULTS = {
     "jobs": ["Xcode build", "tests"],
     # Your own menu items. See the README.
     "commands": [],
-    # Sections to leave out: quick, apps, jobs, idle.
+    # Sections to leave out: load, apps, quick, idle.
     "hide": [],
+    # Also show each worktree's folder, branch and processes, and Open in Finder.
+    "details": False,
 }
 
 AGENT = re.compile(
@@ -558,8 +566,10 @@ def health(procs):
     return used, load, pressure, 1 if pressure >= 2 or used >= 65 or load >= CORES * 2 else 0
 
 
-def command_items(where, tree, depth):
+def command_items(where, tree, depth, level=1):
     for index, command in enumerate(CONFIG["commands"]):
+        if command.get("busy") and not level:
+            continue  # Only wanted while the dot is yellow or red.
         if command.get("on", "worktree") == where:
             # Always through this script, so a branch name never reaches a shell.
             item(command["label"], depth, ("command", str(index), tree), command.get("terminal", False))
@@ -577,7 +587,7 @@ def gather():
         except Exception as error:
             loaded[name] = f"sessions: {type(error).__name__}: {error}"
     found, sims, pushing = stacks(procs, trees), simulators(procs), pushing_trees(procs)
-    now, rows = time.time(), []
+    now, rows, push_group = time.time(), [], push_pids(procs)
     for tree, info in trees.items():
         mine, session, name = controllable(tree, procs), sessions.get(tree), os.path.basename(tree)
         is_main = tree == info["main"]
@@ -586,13 +596,29 @@ def gather():
             "name": session["title"] if session and session.get("title") and not is_main else name,
             "live": bool(session and now - session["at"] < CONFIG["live_minutes"] * 60),
             "stacks": stacks_of(tree, found), "sims": [s for s in sims if name in s["name"]],
-            "github": "github" in read(f"{info['main']}/.git/config"), "pushing": tree in pushing, "mb": sum(p.mb for p in mine),
+            "pushing": tree in pushing, "pushed": pushed(info["main"], info["branch"]), "main": info["main"], "mb": sum(p.mb for p in mine),
         }
+        row["push_cpu"] = sum(p.cpu for p in procs.values() if p.tree == tree and p.pid in push_group)
         row["cpu"] = sum(p.cpu for p in mine) + sum(s["cpu"] for s in row["sims"])
         row["paused"] = any(p.paused for p in mine) or any(s["paused"] for s in row["stacks"].values())
         row["busy"] = bool(mine or row["live"] or row["stacks"] or row["sims"] or row["pushing"])
         rows.append(row)
     return app, loaded, rows, sims
+
+
+def pushed(main, branch):
+    """True when this branch is on GitHub, as far as Git here knows. The default branch has no pull request."""
+    if not branch or "github" not in read(f"{main}/.git/config"):
+        return False
+    refs = f"{main}/.git/refs/remotes/origin"
+    if read(f"{refs}/HEAD") == f"ref: refs/remotes/origin/{branch}":
+        return False
+    if main not in PACKED:
+        PACKED[main] = set(re.findall(r"refs/remotes/origin/(\S+)", read(f"{main}/.git/packed-refs")))
+    return os.path.isfile(f"{refs}/{branch}") or branch in PACKED[main]
+
+
+PACKED = {}
 
 
 def top_of_kind(p, procs):
@@ -624,20 +650,26 @@ def hanging(procs):
 
 def quick_picks(app, rows):
     """What to stop, pause or resume, most useful first. Work in progress never shows up here."""
-    now, picks, names = time.time(), [], {r["tree"]: r["name"] for r in rows}
+    now, picks, busy_mac, names = time.time(), [], health(app.procs)[3] > 0, {r["tree"]: r["name"] for r in rows}
 
     def add(verb, key, name, why, act, cpu=0.0, mb=0.0, first=False):
         picks.append({"verb": verb, "key": key, "name": name, "why": why, "act": act, "rank": (not first, -round(cpu / CORES), -mb)})
 
     for p, mins in hanging(app.procs):
-        name = f"{p.kind[0].upper() + p.kind[1:]}, {names.get(p.tree, 'no worktree')}"
+        name = p.kind + (f" in {names[p.tree]}" if p.tree in names else "")
         add("stop", f"{p.pid}:{p.check}", name, f"hanging {span(mins)}", (cancel, str(p.pid), p.check), first=True)
     for row in rows:
         tree, mine = row["tree"], row["mine"]
         if row["paused"]:
             add("resume", tree, row["name"], "paused", (signal_tree, tree, "resume"))
             continue
-        if row["live"] or row["pushing"] or any(s["oneoff"] for s in row["stacks"].values()):
+        if row["pushing"] or any(s["oneoff"] for s in row["stacks"].values()):
+            continue
+        # A busy Mac needs an answer even when every worktree is in use, so offer the heaviest.
+        heavy = busy_mac and sum(p.cpu for p in mine) / CORES >= 5
+        if heavy and row["live"]:
+            add("pause", tree, row["name"], f"in use · {row['cpu'] / CORES:.0f}%", (signal_tree, tree, "pause"), row["cpu"])
+        if row["live"]:
             continue
         session, pids = row["session"], {p.pid for p in mine}
         # Work that began a moment ago is in use, whoever began it. Its helpers can restart, so skip those.
@@ -663,25 +695,22 @@ def quick_picks(app, rows):
             add(verb, tree, row["name"], f"{why} · {cpu / CORES:.0f}%{size}", (signal_tree, tree, verb), cpu, row["mb"])
         if verb == "stop":
             for sim in row["sims"]:
-                add("stop", sim["udid"], f"Simulator, {row['name']}", why, (close_sim, sim["udid"]), sim["cpu"])
+                add("stop", sim["udid"], f"simulator in {row['name']}", why, (close_sim, sim["udid"]), sim["cpu"])
     return sorted(picks, key=lambda pick: pick["rank"])
 
 
-def quick_section(app, rows, width):
-    picks = quick_picks(app, rows)
-    print("---")
-    if not picks:
-        return item("Nothing to stop or pause", color=GRAY)
-    for verb, title, mark, every in (
-        ("stop", "Stop first", "✕", "Stop all"), ("pause", "Pause for now", "⏸", "Pause all"), ("resume", "Paused", "▶", "Resume all"),
-    ):
+def quick_section(picks, width):
+    for verb, title in (("stop", "Worth stopping"), ("pause", "Worth pausing"), ("resume", "Paused")):
         mine = [pick for pick in picks if pick["verb"] == verb]
-        if mine:
-            header(f"{title} ({len(mine)}), click to {verb}")
+        if not mine:
+            continue
+        print("---")
+        header(title)
         for pick in mine[:5]:
-            item(f"{mark} {clean(pick['name'], width)} · {pick['why']}", 0, ("quick", verb, pick["key"]))
-        if len(mine) > 1:
-            item(f"{every} {len(mine)}", 0, ("quick", verb, "all"))
+            item(f"{verb.capitalize()} {clean(pick['name'], width)} · {pick['why']}", 0, ("quick", verb, pick["key"]),
+                 tooltip={"stop": STOP, "pause": PAUSE}.get(verb, "Continues where it stopped."))
+        if verb == "stop" and len(mine) > 1:
+            item(f"Stop all {len(mine)}", 0, ("quick", verb, "all"))
 
 
 def quick(verb, key):
@@ -703,95 +732,155 @@ def quick(verb, key):
 
 
 def menu():
+    """Black rows do something, gray rows only tell. A row shows only while it applies."""
     app, loaded, rows, sims = gather()
     procs, width, hide, now = app.procs, CONFIG["name_width"], CONFIG["hide"], time.time()
-    busy = sorted((r for r in rows if r["busy"]), key=lambda r: -r["cpu"])
-    idle = sorted((r for r in rows if not r["busy"] and not r["is_main"]), key=lambda r: r["session"]["at"] if r["session"] else 0)
-    names = {r["tree"]: r["name"] for r in rows}
     used, load, pressure, level = health(procs)
+    picks = quick_picks(app, rows) if "quick" not in hide else []
+    jobs = find_jobs(procs)
+    for row in rows:
+        row["jobs"] = [job for job in jobs if job[1].tree == row["tree"]]
 
     print(f"{('🟢', '🟡', '🔴')[level]} {used:.0f}%{why(used, load, pressure, level)}\n---")
     if CONFIG_PROBLEM:
         item(f"⚠️ {clean(CONFIG_PROBLEM, 50)}", color=RED)
-    item(f"CPU {used:.0f}% · load {load:.0f}")
-    if pressure > 1:
-        item("Memory is tight" if pressure == 2 else "Memory is full", color=RED)
-    if "quick" not in hide:
-        quick_section(app, rows, width)
+    if "load" not in hide:
+        load_bar(load)
+    if level and "apps" not in hide:
+        apps_section(procs, pressure)
+    quick_section(picks, width)
+    pushes = sum(name == "Push" for name, _ in jobs)
+    if level and pushes and not picks and "quick" not in hide:
         print("---")
-    if "apps" not in hide:
-        apps_section(procs)
-    if "jobs" not in hide:
-        jobs_section(procs, names, rows, sims, width)
+        header("Worth pausing")
+        item(f"Nothing. {pushes} pushes are using the Mac" if pushes > 1 else "Nothing. A push is using the Mac", color=GRAY)
+
+    listed = {pick["key"] for pick in picks}
+    share = lambda row: (row["cpu"] + row["push_cpu"]) / CORES
+    working = [r for r in rows if r["tree"] not in listed and (r["jobs"] or r["pushing"] or r["sims"] or share(r) >= 1)]
+    working.sort(key=share, reverse=True)
+    if working or any(not job[1].tree for job in jobs):
+        print("---")
+        header("Working now")
+    for row in working:
+        percent = [f"{share(row):.0f}%"] if share(row) >= 1 else []  # Tests in Docker spend their CPU there.
+        item(" · ".join([clean(row["name"], width), *doing(row), *percent]))
+        details(row, 1, app, loaded, width)
+    for name, p in jobs:
+        if not p.tree:
+            item(f"{name} outside a worktree · {short_age(p.age)}")
+            cancel_items(name, p, 1)
+    owned = {s["udid"] for row in rows for s in row["sims"]}
+    for sim in sims:
+        if sim["udid"] not in owned:
+            item(f"Simulator · {sim['name']}")
+            item("Close simulator", 1, ("close-sim", sim["udid"]))
+    if CONFIG["simulator_limit"] and len(sims) > CONFIG["simulator_limit"]:
+        item(f"⚠️ {len(sims)} simulators open, limit {CONFIG['simulator_limit']}", color=RED)
     addon_rows(loaded, "menu", 0, app)
 
-    print("---")
-    header(f"In use ({len(busy)})")
     if not app.trees:
         item("No Git repos found. Run deload.20s.py init, then set repos in config.json.")
-    for row in busy:
-        mark = "⏸" if row["paused"] else "●" if row["live"] else "○"
-        item(f"{mark} {clean(row['name'], width)} · {row['cpu'] / CORES:.0f}%")
-        details(row, 1, app, loaded, width)
-    if idle and "idle" not in hide:
-        print("---")
-        item(f"Idle ({len(idle)})")
-        for row in idle:
-            when = ago(now - row["session"]["at"]) if row["session"] else "no recent session"
-            item(f"{clean(row['name'], 44)} · {when}", 1)
+    rest = [r for r in rows if r not in working and (r["busy"] or not r["is_main"])]
+    rest.sort(key=lambda r: (not r["busy"], r["session"]["at"] if r["session"] else 0))
+    shown = []
+    for row in rest if "idle" not in hide else ():
+        with contextlib.redirect_stdout(io.StringIO()) as side:
             details(row, 2, app, loaded, 44)
-    print("---")
-    command_items("menu", "", 0)
+        if "bash=" in side.getvalue() or "href=" in side.getvalue():  # Otherwise there is nothing to click.
+            shown.append((row, side.getvalue()))
+    if shown:
+        print("---")
+        item(f"Quiet worktrees ({len(shown)})")
+        for row, side in shown:
+            when = "in use" if row["live"] else ago(now - row["session"]["at"]) if row["session"] else "no recent session"
+            item(f"{clean(row['name'], 44)} · {when}", 1)
+            print(side, end="")
+    if any(c.get("on") == "menu" and (level or not c.get("busy")) for c in CONFIG["commands"]):
+        print("---")
+        command_items("menu", "", 0, level)
     for name, module in loaded.items():
         if isinstance(module, str):
             item(f"⚠️ {name}.py: {clean(module, 50)}", color=RED)
-    item("Refresh")
 
 
-def apps_section(procs):
-    apps = {}
+def load_bar(load):
+    """The work that wants a core, against the cores there are."""
+    times = load / CORES
+    over = "" if times <= 1 else f" · {times:.1f}× normal" if times < 9.95 else f" · {times:.0f}× normal"
+    item(f"Load {load:.0f}{over or ' · normal'} ({CORES} cores)", size="12", color=GRAY)
+    print(f" | image={gauge(times)}")
+
+
+def gauge(times, width=560, height=28, corner=8):
+    """A PNG bar, in base64, in the style of the Storage bar in System Settings. It is four times normal at full
+    width. Green is normal, and gray after the gap is over it. The grays suit a light and a dark menu."""
+    mark, end = width // 4, max(corner, min(width, round(width * times / 4)))
+
+    def pixel(x, y):
+        if abs(x - mark) < 2 or (abs(x - end) < 2 and end < width):
+            return (0, 0, 0, 0)
+        # Only the four outer corners are round.
+        dx, dy = max(corner - x - 0.5, x + 0.5 - width + corner, 0), max(corner - y - 0.5, y + 0.5 - height + corner, 0)
+        inside = max(0.0, min(1.0, corner + 0.5 - (dx * dx + dy * dy) ** 0.5))
+        color = (128, 128, 128, 0.28) if x >= end else (48, 190, 84, 1) if x < mark else (104, 104, 108, 1)
+        return (*color[:3], round(255 * inside * color[3]))
+
+    raw = b"".join(b"\0" + bytes(v for x in range(width) for v in pixel(x, y)) for y in range(height))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    # 5669 pixels a meter is 144 a inch, so a Retina screen shows it sharp at half this size.
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+    png += chunk(b"pHYs", struct.pack(">IIB", 5669, 5669, 1)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    return base64.b64encode(png).decode()
+
+
+def apps_section(procs, pressure):
+    cpu, memory = {}, {}
     for p in procs.values():
-        apps[app_name(p.args)] = apps.get(app_name(p.args), 0) + p.cpu
-    item("Top apps")
-    for name, cpu in sorted(apps.items(), key=lambda kv: -kv[1])[:8]:
-        item(f"{cpu / CORES:.0f}%  {name}", 1)
-        mine = [p for p in procs.values() if p.cpu >= 1 and (p.tree or p.kind) and app_name(p.args) == name and not off_limits(p, procs)]
-        for p in sorted(mine, key=lambda p: -p.cpu)[:6]:
-            process_item(p, 2, f" · {clean(os.path.basename(p.tree) if p.tree else 'no worktree', 30)}")
+        name = app_name(p.args)
+        cpu[name], memory[name] = cpu.get(name, 0) + p.cpu, memory.get(name, 0) + p.mb
+    top = lambda totals: sorted(totals.items(), key=lambda kv: -kv[1])[:6]
+    if pressure > 1:
+        item("Memory is tight. See what uses it" if pressure == 2 else "Memory is full. See what uses it", color=RED)
+        for name, mb in top(memory):
+            item(f"{mb / 1024:.1f} GB  {name}", 1, color=GRAY)
+    item("See what uses the CPU")
+    for name, share in top(cpu):
+        item(f"{share / CORES:.0f}%  {name}", 1, color=GRAY)
 
 
-def jobs_section(procs, names, rows, sims, width):
+def find_jobs(procs):
+    """(name, process) for each push, test run and build."""
     jobs = []
     for p in procs.values():
         if re.match(r"^\S*git\b", p.args) and is_push(p.args):
             jobs.append(("Push", p))
-        elif p.kind in CONFIG["jobs"] and not SHELL.match(p.args) and not off_limits(p, procs):
-            if top_of_kind(p, procs):
-                jobs.append((p.kind[0].upper() + p.kind[1:], p))
-    if jobs or sims:
-        print("---")
-        header(f"Jobs ({len(jobs)})")
-    for name, p in jobs:
-        item(f"{name} · {clean(names.get(p.tree, 'no worktree'), width)} · {short_age(p.age)}")
-        row = next((r for r in rows if r["tree"] == p.tree), None)
-        if name == "Push" and row:
-            # `git push origin HEAD:other` goes to a branch with another name.
-            to = PUSH_TO.search(p.args)
-            pr_item(row, 1, to.group(1) if to else row["branch"])
-            if PUSH_WORDS.match(p.args) and "--no-verify" not in p.args:
-                item("Push --no-verify…", 1, ("push-unchecked", str(p.pid), p.check))
-        item("Cancel this push…" if name == "Push" else "Cancel this job", 1, ("cancel", str(p.pid), p.check))
-    if CONFIG["simulator_limit"] and len(sims) > CONFIG["simulator_limit"]:
-        item(f"⚠️ {len(sims)} simulators open, limit {CONFIG['simulator_limit']}", color=RED)
-    for sim in sims:
-        owner = next((r["name"] for r in rows if sim in r["sims"]), sim["name"])
-        item(f"Simulator · {clean(owner, width)}")
-        item("Close this simulator", 1, ("close-sim", sim["udid"]))
+        elif p.kind in CONFIG["jobs"] and not SHELL.match(p.args) and not off_limits(p, procs) and top_of_kind(p, procs):
+            jobs.append((p.kind[0].upper() + p.kind[1:], p))
+    return jobs
 
 
-def pr_item(row, depth, branch):
-    if branch and row["github"]:
-        item("Open pull request", depth, ("pr", row["tree"], branch))
+def doing(row):
+    """What a row is busy with, in words."""
+    pushes = [p for name, p in row["jobs"] if name == "Push"]
+    if pushes or row["pushing"]:  # Tests during a push are the push's own.
+        return ["pushing " + short_age(pushes[0].age) if pushes else "pushing"]
+    words = list(dict.fromkeys(f"{name.lower()} {short_age(p.age)}" for name, p in row["jobs"]))[:1]
+    return words or (["simulator"] if row["sims"] else [])
+
+
+PAUSE = "Freezes it where it is, which frees the CPU. Resume picks up from there. A paused test can time out."
+STOP = "Ends it. Nothing in your files changes. Start it again yourself when you need it."
+
+
+def cancel_items(name, p, depth):
+    if name == "Push" and p.tree and PUSH_WORDS.match(p.args) and "--no-verify" not in p.args:
+        item("Push --no-verify…", depth, ("push-unchecked", str(p.pid), p.check), tooltip="Sends this push now and skips its tests. Asks first.")
+    item("Cancel push…" if name == "Push" else f"Cancel {name if name.isupper() else name[0].lower() + name[1:]}", depth, ("cancel", str(p.pid), p.check),
+         tooltip="Your commits stay on this Mac. Asks first." if name == "Push" else STOP)
 
 
 def process_item(p, depth, where=""):
@@ -802,30 +891,38 @@ def process_item(p, depth, where=""):
 
 
 def details(row, depth, app, loaded, width):
+    """A worktree's side menu: what it is, then only the actions that would work now."""
     tree, mine = row["tree"], row["mine"]
-    running = (["push"] if row["pushing"] else []) + sorted({p.kind for p in mine if p.kind})
-    running += (["simulator"] if row["sims"] else []) + (["Docker"] if row["stacks"] else [])
+    kinds = sorted({p.kind for p in mine if p.kind}) + (["Docker"] if row["stacks"] else [])
     if len(row["name"]) > width:
-        item(clean(row["name"], 70), depth)
-    if running:
-        item("Running: " + ", ".join(running), depth)
-    if row["busy"]:
-        item("Status: " + ("paused" if row["paused"] else "session active" if row["live"] else "running, no recent session"), depth)
-    item(f"Folder: {os.path.basename(tree)}", depth)
-    item(f"Branch: {clean(row['branch'] or 'none (detached)', 70)}", depth)
-    if mine:
-        item(f"{len(mine)} processes · {row['mb'] / 1024:.1f} GB memory", depth)
-        for p in sorted(mine, key=lambda p: (-p.cpu, -p.mb))[:12]:
-            process_item(p, depth + 1)
+        item(clean(row["name"], 70), depth, color=GRAY)
+    if CONFIG["details"]:
+        item(f"Folder: {os.path.basename(tree)}", depth, color=GRAY)
+        item(f"Branch: {clean(row['branch'] or 'none (detached)', 70)}", depth, color=GRAY)
+        if mine:
+            item(f"{len(mine)} processes · {row['mb'] / 1024:.1f} GB memory", depth)
+            for p in sorted(mine, key=lambda p: (-p.cpu, -p.mb))[:12]:
+                process_item(p, depth + 1)
+        item("Open in Finder", depth, bash="/usr/bin/open", param1=tree, terminal="false")
+    pushes = [p for name, p in row.get("jobs", ()) if name == "Push"]
+    # `git push origin HEAD:other` goes to a branch with another name.
+    names = [m.group(1) for m in (PUSH_TO.search(p.args) for p in pushes) if m and pushed(row["main"], m.group(1))]
+    if names or row["pushed"]:
+        item("Open PR on GitHub", depth, ("pr", tree, names[0] if names else row["branch"]))
     addon_rows(loaded, "worktree", depth, app, tree)
-    item("Open in Finder", depth, bash="/usr/bin/open", param1=tree, terminal="false")
-    pr_item(row, depth, row["branch"])
     command_items("worktree", tree, depth)
+    for name, p in row.get("jobs", ()):
+        if name == "Push" or not row["pushing"]:
+            cancel_items(name, p, depth)
+    for sim in row["sims"]:
+        item("Close simulator", depth, ("close-sim", sim["udid"]))
     if mine or row["stacks"]:
-        item("Resume", depth, ("resume", tree)) if row["paused"] else item("Pause", depth, ("pause", tree))
-        item("Stop servers and tests", depth, ("stop", tree))
-    if not row["is_main"]:
-        item("Remove worktree…", depth, ("remove", tree))
+        what = " and ".join([", ".join(kinds[:-1]), kinds[-1]] if len(kinds) > 1 else kinds) or "what it runs"
+        item(f"Resume {what}" if row["paused"] else f"Pause {what}", depth, ("resume" if row["paused"] else "pause", tree),
+             tooltip="Continues where it stopped." if row["paused"] else PAUSE)
+        item(f"Stop {what}", depth, ("stop", tree), tooltip=STOP)
+    if not row["is_main"] and not row["busy"] and not any(p.tree == tree and AGENT.search(p.args) for p in app.procs.values()):
+        item("Delete worktree…", depth, ("remove", tree), tooltip="Deletes the folder. The branch and its commits stay. Asks first.")
 
 
 # --- actions -----------------------------------------------------------------------------
@@ -1056,8 +1153,8 @@ def remove(tree):
     if DRY:
         return print(f"would ask, then remove {tree}")
     if not confirm(
-        f"Remove {name}?\n\nThis deletes the folder and everything Git ignores in it, such as .env and node_modules. "
-        f"It cannot be undone.\n\nThe branch and its commits stay: {branch or 'already on another branch'}.", "Remove"
+        f"Delete {name}?\n\nThis deletes the folder and everything Git ignores in it, such as .env and node_modules. "
+        f"It cannot be undone.\n\nThe branch and its commits stay: {branch or 'already on another branch'}.", "Delete"
     ):
         return None
     # Asked again: the dialog can sit open while a session starts.
@@ -1067,7 +1164,7 @@ def remove(tree):
         return notify(f"Kept {name}. {reason}")
     # No --force, so Git refuses too when something changed.
     result = sh("git", "-C", trees[tree]["main"], "-c", "status.showUntrackedFiles=normal", "worktree", "remove", tree, timeout=600)
-    notify(f"Could not remove {name}: {result.stderr.strip()[:120]}" if result.returncode else f"Removed {name}. Its branch stays.")
+    notify(f"Could not delete {name}: {result.stderr.strip()[:120]}" if result.returncode else f"Deleted {name}. Its branch stays.")
 
 
 def close_sim(udid):

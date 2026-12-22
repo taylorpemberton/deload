@@ -8,27 +8,25 @@ A Mac menu bar app for git worktrees. See which worktree or coding agent session
 
 It's for people who run several Claude Code, Codex, or Cursor sessions at once and wonder why the Mac is slow.
 
-<img src="brand/menu.png" width="625" alt="The Deload menu with made-up names. It lists what to stop first, what to pause, running jobs, and each worktree with its share of the CPU. The side menu of a push offers Open pull request, Push --no-verify, and Cancel this push.">
+<img src="brand/menu.png" width="625" alt="The Deload menu with made-up names. A bar shows the load against the number of cores. Below it are what is worth stopping, what is worth pausing, and what is working now. The side menu of a push offers Open PR on GitHub, Push --no-verify, and Cancel push.">
 
-`●` an agent was active in the last 15 minutes. `○` something is running, with no recent session. `⏸` paused. The side menu says the same in words.
+**Black rows do something when you click them. Gray rows only tell you something.** A row shows only while it applies, and each action explains itself when you hold the pointer over it.
+
+- **The bar** is how much work wants your CPU. Green is normal: one task for each core. Gray after it is work waiting in line.
+- **Worth stopping** lists hanging jobs, then worktrees with no session activity for an hour, by CPU and memory. A job hangs when it is over 20 minutes old and uses no CPU.
+- **Worth pausing** lists worktrees that went quiet 15 to 60 minutes ago. On a busy Mac it also offers the heaviest ones you are using.
+- **Working now** lists pushes, tests, simulators, and any worktree using the CPU.
+- **Quiet worktrees** holds the rest. Delete the ones you are done with here.
 
 When the dot is about memory or load instead of CPU, the menu bar says so: `🔴 40% memory`.
 
-## Stop first, pause for now
-
-The top of the menu ranks what to clear. Click a row to act on it.
-
-- **Stop first** lists hanging jobs, then worktrees with no session activity for an hour, by CPU and memory. A job hangs when it is over 20 minutes old and uses no CPU.
-- **Pause for now** lists worktrees that went quiet 15 to 60 minutes ago.
-- **Paused** brings one back.
-
-A push, a test run in Docker, and a worktree with a recent session or newly started work never show here. Each click checks again before it acts.
+Deload never suggests stopping a push, a test run in Docker, or a worktree with a recent session. Each click checks again before it acts.
 
 ## Pushes and pull requests
 
-- **Open pull request** opens the branch's pull request in your browser. If there is none, it opens GitHub's page to start one. Needs the `gh` tool.
+- **Open PR on GitHub** shows once the branch is on GitHub. It opens the pull request in your browser, or GitHub's page to start one. Needs the `gh` tool.
 - **Push --no-verify** cancels a running push and sends it again without its pre-push hook. It asks first and shows the exact command. The tests and lint in that hook do not run.
-- **Cancel this push** ends it. Your commits stay on your Mac.
+- **Cancel push** ends it. Your commits stay on your Mac.
 
 ## Install
 
@@ -43,6 +41,8 @@ Open SwiftBar and pick a plugin folder when it asks. Then link the script into t
 ln -s ~/deload/deload.20s.py "$(defaults read com.ameba.SwiftBar PluginDirectory)/"
 ```
 
+SwiftBar's own settings are hidden to keep the menu short. Hold Option and click the menu bar item to see them.
+
 It's one Python file with no packages to install, and it uses the Python that comes with Apple's Command Line Tools. The `20s` in the file name is how often it runs.
 
 ## What it will not touch
@@ -52,7 +52,7 @@ It's one Python file with no packages to install, and it uses the Python that co
 - **A `git push`.** Pause and stop skip it. Only its own side menu can end it, after asking.
 - **Docker stacks you protect** in the settings.
 
-**Remove** asks first. It refuses when an agent is open, a pull request is open, files are uncommitted, something is running, or another worktree is inside it. It also refuses when it can't check one of these. The branch and its commits stay. Files that Git ignores, such as `.env`, are deleted with the folder.
+**Delete worktree** asks first. It refuses when an agent is open, a pull request is open, files are uncommitted, something is running, or another worktree is inside it. It also refuses when it can't check one of these. The branch and its commits stay. Files that Git ignores, such as `.env`, are deleted with the folder.
 
 A paused test can time out, and a paused server still uses memory.
 
@@ -68,15 +68,16 @@ This writes `~/.config/deload/config.json`. Every setting is optional. A misspel
 | --- | --- |
 | `repos` | Folders to watch. Globs work. Default: every repo in `~/projects`, `~/code`, `~/src`, `~/dev`, and `~/Developer`. |
 | `kinds` | Name a kind of process by a pattern. Set one to `null` to drop it. |
-| `jobs` | Which kinds also show under Jobs. |
+| `jobs` | Which kinds count as a job, with a Cancel of their own. |
 | `commands` | Your own menu items. |
 | `protected` | Patterns for processes no button may touch. |
 | `protected_stacks` | Docker Compose projects no button may touch. |
 | `simulator_limit` | Warn above this many open iOS simulators. |
 | `check_open_prs` | Ask GitHub before a remove. Needs the `gh` tool. |
-| `stale_minutes`, `hang_minutes` | When a quiet worktree or an idle job moves to Stop first. |
+| `stale_minutes`, `hang_minutes` | When a quiet worktree or an idle job moves to Worth stopping. |
 | `waiting` | Patterns for commands that wait in a queue, so they don't count as hanging. |
-| `live_minutes`, `name_width`, `hide` | How it looks. `hide` takes `quick`, `apps`, `jobs`, and `idle`. |
+| `live_minutes`, `name_width`, `hide` | How it looks. `hide` takes `load`, `apps`, `quick`, and `idle`. |
+| `details` | Also show each worktree's folder, branch, and processes, and Open in Finder. |
 
 A command is a label and the words to run. `{path}`, `{branch}`, and `{name}` are filled in:
 
@@ -84,7 +85,7 @@ A command is a label and the words to run. `{path}`, `{branch}`, and `{name}` ar
 { "label": "Open in VS Code", "run": ["code", "{path}"] }
 ```
 
-Add `"terminal": true` to see it run, `"confirm": "Sure?"` to be asked first, or `"on": "menu"` to put it in the main menu.
+Add `"terminal": true` to see it run, `"confirm": "Sure?"` to be asked first, or `"on": "menu"` to put it in the main menu. With `"busy": true` too, it shows only while the dot is yellow or red.
 
 ## Add-ons
 

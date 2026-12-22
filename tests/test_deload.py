@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -185,7 +186,7 @@ class DeloadTests(unittest.TestCase):
         self.load(kinds={"My server": "http.server"}, protected=["sleep 61"], commands=[command])
         self.server(), self.start("/bin/sleep", "61")
         menu = self.menu()
-        self.assertIn("Running: My server", menu)
+        self.assertIn("Pause My server", menu)
         self.assertIn("--Note it", menu)
         self.assertEqual(len(self.lb.controllable(self.tree, self.lb.snapshot()[0])), 1)
         self.lb.run_command("0", self.tree)
@@ -206,7 +207,7 @@ class DeloadTests(unittest.TestCase):
         )
         self.load(addons={"good": good, "bad": "def menu(app):\n    return 1 / 0\n", "broken": "def ("})
         menu = self.menu()
-        for text in ("\nTop row", "\n--Inside", "--Mark", "● My task", "bad.py: ZeroDivisionError", "broken.py: SyntaxError"):
+        for text in ("\nTop row", "\n--Inside", "--Mark", "My task · in use", "bad.py: ZeroDivisionError", "broken.py: SyntaxError"):
             self.assertIn(text, menu)
         self.lb.main(["call", "good", "mark", self.tree])
         self.assertTrue(os.path.exists(f"{self.tree}/marked"))
@@ -273,7 +274,7 @@ class DeloadTests(unittest.TestCase):
         os.environ["LC_ALL"] = "de_DE.UTF-8"
         self.addCleanup(os.environ.pop, "LC_ALL", None)
         self.start("/bin/sh", "-c", "sleep 60; :", b"\xff\xfe")
-        self.assertIn("In use", self.menu())
+        self.assertIn("Load ", self.menu())
 
     def test_the_reftable_format_gives_the_real_branch(self):
         folder = f"{self.base}/ref"
@@ -352,9 +353,16 @@ class DeloadTests(unittest.TestCase):
         self.assertIn("Nothing changed", self.said[-1])
 
     def test_open_pull_request_finds_it_or_starts_one(self):
-        self.assertNotIn("Open pull request", self.menu())
+        self.assertNotIn("Open PR on GitHub", self.menu())
         git(self.repo, "remote", "add", "origin", "https://github.com/example/none.git")
-        self.assertIn("Open pull request", self.menu())
+        self.assertNotIn("Open PR on GitHub", self.menu(), "the branch is only on this Mac")
+        git(self.repo, "update-ref", "refs/remotes/origin/feature", "feature")
+        self.assertIn("Open PR on GitHub", self.menu())
+        git(self.repo, "pack-refs", "--all")
+        self.lb.PACKED.clear()
+        self.assertIn("Open PR on GitHub", self.menu())
+        git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/feature")
+        self.assertNotIn("Open PR on GitHub", self.menu(), "the default branch has none")
         real, opened, on_github = self.lb.sh, [], [True]
 
         def fake(*a, **k):
@@ -409,7 +417,7 @@ class DeloadTests(unittest.TestCase):
             "c": "def worktree(app, tree):\n    return [5]\n",
         })
         menu = self.menu()
-        for text in ("a.py: sessions: KeyError", "b.py: KeyError", "c.py: ", "\nRefresh"):
+        for text in ("a.py: sessions: KeyError", "b.py: KeyError", "c.py: "):
             self.assertIn(text, menu)
 
     def quiet(self, mins, old=True, **config):
@@ -428,7 +436,7 @@ class DeloadTests(unittest.TestCase):
         for mins, want in ((2, []), (30, [("pause", self.tree)]), (90, [("stop", self.tree)])):
             self.quiet(mins)
             self.assertEqual(self.picks(), want)
-        self.assertIn("✕ Task · quiet 1h", self.menu())
+        self.assertIn("Stop Task · quiet 1h", self.menu())
         self.quiet(90, old=False)
         self.assertEqual(self.picks(), [], "work that just began is in use")
 
@@ -517,9 +525,69 @@ class DeloadTests(unittest.TestCase):
         self.load(repos=[f"{self.base}/nowhere/*"])
         self.assertIn("No Git repos found", self.menu())
 
-    def test_a_status_symbol_is_also_in_words(self):
+    def test_a_row_shows_only_while_it_applies(self):
+        self.only_this_worktree()
+        self.load_health(0)
+        menu = self.menu()
+        self.assertIn("Delete worktree…", menu)
+        for text in ("Pause", "Stop", "Resume", "Working now", "Worth", "See what uses", "simulator"):
+            self.assertNotIn(text, menu)
         self.server()
-        self.assertIn("--Status: running, no recent session", self.menu())
+        menu = self.menu()
+        self.assertIn("Pause what it runs", menu)
+        self.assertNotIn("Delete worktree…", menu, "it would refuse")
+        self.load_health(1)
+        self.assertIn("See what uses the CPU", self.menu())
+
+    def only_this_worktree(self):
+        """Leaves out whatever else this Mac is running."""
+        find = self.lb.find_jobs
+        self.lb.find_jobs = lambda procs: [job for job in find(procs) if job[1].tree == self.tree]
+        self.lb.simulators = lambda procs: []
+
+    def load_health(self, level, pressure=1):
+        self.lb.health = lambda procs: (10, 3, pressure, level)
+
+    def test_every_row_with_nothing_to_click_is_gray(self):
+        self.server()
+        self.load_health(1, pressure=2)
+        for line in self.menu().splitlines()[2:]:
+            if line.strip("-") and "image=" not in line and "bash=" not in line and "href=" not in line:
+                has_side_menu = 'refresh="true"' in line or "Memory is" in line
+                self.assertTrue("color=" in line or has_side_menu, line)
+
+    def test_a_busy_mac_offers_the_heaviest_worktree_even_in_use(self):
+        self.server()
+        self.quiet(1)
+        app, _, rows, _ = self.lb.gather()
+        row = next(row for row in rows if row["tree"] == self.tree)
+        row["mine"][0].cpu = 40 * self.lb.CORES
+        row["cpu"] = 40 * self.lb.CORES
+        for level, want in ((0, []), (1, [("pause", "in use · 40%")])):
+            self.load_health(level)
+            self.assertEqual([(p["verb"], p["why"]) for p in self.lb.quick_picks(app, rows)], want)
+
+    def test_worth_pausing_says_when_pushes_are_the_load(self):
+        self.slow_push()
+        self.only_this_worktree()
+        self.load_health(1)
+        self.assertIn("Nothing. A push is using the Mac", self.menu())
+
+    def test_the_load_bar_is_a_png_and_names_normal(self):
+        import base64
+        self.assertTrue(base64.b64decode(self.lb.gauge(2.5)).startswith(b"\x89PNG"))
+        cores = self.lb.CORES
+        for load, want in ((cores * 0.5, "· normal ("), (cores * 7, "7.0× normal"), (cores * 12, "12× normal")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.lb.load_bar(load)
+            self.assertIn(want, out.getvalue())
+
+    def test_a_command_can_wait_for_a_busy_mac(self):
+        self.load(commands=[{"label": "Tidy", "run": ["true"], "on": "menu", "busy": True}])
+        for level in (0, 1):
+            self.load_health(level)
+            self.assertEqual("Tidy" in self.menu(), bool(level))
 
     def test_the_examples_load(self):
         examples = {}
@@ -529,7 +597,10 @@ class DeloadTests(unittest.TestCase):
         with open(f"{ROOT}/examples/config.json") as f:
             settings = json.load(f)
         self.load(addons=examples, **{**settings, "repos": [self.repo]})
-        self.server()
+        with socket.socket() as free:
+            free.bind(("", 0))
+            port = 20000 + free.getsockname()[1] % 20000  # A helper's port would be left out.
+        self.start("/usr/bin/python3", "-m", "http.server", str(port))
         menu = self.menu()
         self.assertNotIn("⚠️", menu)
         self.assertRegex(menu, r"Open localhost:\d+ \| href=\"http://localhost:\d+\"")

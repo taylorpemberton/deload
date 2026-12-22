@@ -22,5 +22,5 @@ def worktree(app, tree):
     for proc in app.procs.values():
         if proc.tree == tree:
             ports |= PORTS.get(proc.pid, set())
-    for port in sorted(ports):
+    for port in sorted(p for p in ports if p < 49152):  # macOS hands out the higher ones to helpers.
         yield app.row(f"Open localhost:{port}", href=f"http://localhost:{port}")
