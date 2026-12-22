@@ -557,6 +557,7 @@ class DeloadTests(unittest.TestCase):
                 self.assertTrue("color=" in line or has_side_menu, line)
 
     def test_a_busy_mac_offers_the_heaviest_worktree_even_in_use(self):
+        self.lb.hanging = lambda procs: []  # The clock below would age this Mac's real jobs too.
         self.server()
         self.quiet(1)
         app, _, rows, _ = self.lb.gather()

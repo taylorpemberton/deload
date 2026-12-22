@@ -87,6 +87,12 @@ A command is a label and the words to run. `{path}`, `{branch}`, and `{name}` ar
 
 Add `"terminal": true` to see it run, `"confirm": "Sure?"` to be asked first, or `"on": "menu"` to put it in the main menu. With `"busy": true` too, it shows only while the dot is yellow or red.
 
+If your team has a script that prunes merged worktrees, this puts it in the menu:
+
+```json
+{ "label": "Prune merged worktrees…", "run": ["bash", "-c", "cd ~/code/my-app && ./prune.sh"], "on": "menu", "terminal": true }
+```
+
 ## Add-ons
 
 For more than a command, put a Python file in `~/.config/deload/addons/`:
