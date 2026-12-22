@@ -49,6 +49,7 @@ class DeloadTests(unittest.TestCase):
         self.said, self.asked, self.answer = [], [], False
         self.lb.notify = self.said.append
         self.lb.confirm = lambda text, button: (self.asked.append(text), self.answer)[1]
+        self.lb.CLAUDE_LOGS = f"{self.base}/logs"
         self.lb.CLAUDE_SESSIONS, self.lb.CACHE = f"{self.base}/none", f"{self.base}/cache/s.json"
 
     def start(self, *command, cwd=None):
@@ -381,6 +382,41 @@ class DeloadTests(unittest.TestCase):
         self.assertIn("Left it alone", self.said[-1])
         self.assertIsNone(server.poll())
 
+    def test_a_fresh_claude_log_beats_an_old_time_from_the_app(self):
+        self.server()
+        self.quiet(300)
+        self.assertEqual(self.picks(), [("stop", self.tree)])
+        folder = f"{self.base}/logs/{self.lb.re.sub('[^A-Za-z0-9]', '-', self.tree)}"
+        os.makedirs(folder)
+        open(f"{folder}/a.jsonl", "w").close()
+        self.lb.ask_addons = lambda loaded, hook, *args: []
+        self.lb.claude_sessions = lambda: {self.tree: {"title": "Task", "at": time.time() - 18000}}
+        self.assertEqual(self.picks(), [])
+        old = time.time() - 1800
+        os.utime(f"{folder}/a.jsonl", (old, old))
+        self.assertEqual(self.picks(), [("pause", self.tree)])
+
+    def test_another_agent_in_the_worktree_keeps_it_off_the_list(self):
+        self.server()
+        self.quiet(300)
+        app, _, rows, _ = self.lb.gather()
+        agent = self.lb.Proc("999999 1 S 0.0 9 45:00 /usr/local/bin/codex")
+        agent.tree = self.tree
+        app.procs[agent.pid] = agent
+        self.assertEqual([p for p in self.lb.quick_picks(app, rows) if p["key"] == self.tree], [])
+
+    def test_stop_all_checks_each_one_again(self):
+        done, rounds = [], []
+
+        def picks(app, rows):
+            rounds.append(1)
+            left = ["a", "b"] if len(rounds) == 1 else ["a"]  # Work began in b during the first stop.
+            return [{"verb": "stop", "key": k, "act": (done.append, k)} for k in left]
+
+        self.lb.quick_picks = picks
+        self.lb.quick("stop", "all")
+        self.assertEqual(done, ["a"])
+
     def test_only_an_old_idle_job_is_hanging(self):
         self.load(waiting=["my-queue"])
 
@@ -404,6 +440,10 @@ class DeloadTests(unittest.TestCase):
             ((70, 9, 2, 1), ""), ((20, 9, 2, 1), " memory"), ((70, 9, 4, 2), " memory"), ((20, 90, 1, 1), " load"), ((20, 1, 1, 0), ""),
         ):
             self.assertEqual(self.lb.why(*args), want, args)
+
+    def test_no_repos_says_what_to_do(self):
+        self.load(repos=[f"{self.base}/nowhere/*"])
+        self.assertIn("No Git repos found", self.menu())
 
     def test_a_status_symbol_is_also_in_words(self):
         self.server()

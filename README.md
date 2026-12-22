@@ -118,7 +118,7 @@ Start from [examples/template.py](examples/template.py). [examples/ports.py](exa
 
 ## Agents
 
-Deload protects Claude Code, Codex, Cursor, Gemini, OpenCode, Aider, and Amp. Session titles come from the Claude desktop app. For other agents, the row shows the folder name until someone writes a `sessions` add-on.
+Deload protects Claude Code, Codex, Cursor, Gemini, OpenCode, Aider, and Amp. Session titles come from the Claude desktop app, and the last activity from Claude Code's own logs. For other agents, the row shows the folder name until someone writes a `sessions` add-on.
 
 ## Contribute
 

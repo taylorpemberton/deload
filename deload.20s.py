@@ -41,6 +41,7 @@ HOME = os.path.expanduser("~")
 CONFIG_DIR = os.environ.get("DELOAD_CONFIG") or f"{HOME}/.config/deload"
 CACHE = f"{HOME}/.cache/deload-sessions.json"
 CLAUDE_SESSIONS = f"{HOME}/Library/Application Support/Claude/claude-code-sessions"
+CLAUDE_LOGS = f"{HOME}/.claude/projects"
 SIMULATORS = f"{HOME}/Library/Developer/CoreSimulator/Devices"
 PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + f"{HOME}/.local/bin"
 CORES = os.cpu_count() or 8
@@ -398,6 +399,19 @@ def claude_sessions():
     return newest
 
 
+def add_claude_logs(sessions, trees):
+    """Claude Code writes to a log as it works, in the terminal too. The desktop app's own time can
+    be hours behind it."""
+    for tree in trees:
+        try:
+            with os.scandir(f"{CLAUDE_LOGS}/{re.sub('[^A-Za-z0-9]', '-', tree)}") as files:
+                wrote = max((f.stat().st_mtime for f in files if f.name.endswith(".jsonl")), default=0)
+        except OSError:
+            continue
+        session = sessions.get(tree) or {"title": "", "at": 0}
+        sessions[tree] = {**session, "at": max(session["at"], wrote)}
+
+
 # --- add-ons -----------------------------------------------------------------------------
 
 
@@ -551,6 +565,7 @@ def gather():
     loaded = addons()
     app = App(procs, trees)
     sessions = claude_sessions()
+    add_claude_logs(sessions, trees)
     for name, answer in ask_addons(loaded, "sessions", app):
         try:
             sessions.update({real(k): {"title": str(v.get("title") or ""), "at": float(v["at"])} for k, v in dict(answer).items()})
@@ -624,10 +639,13 @@ def quick_picks(app, rows):
         youngest = min((minutes(p.age) for p in mine if p.ppid not in pids), default=float("inf"))
         if youngest < CONFIG["live_minutes"]:
             continue
+        agents = [p for p in app.procs.values() if p.tree == tree and AGENT.search(p.args)]
+        if any("claude" not in p.args.lower() for p in agents):
+            continue  # Codex and the rest leave no time here, so they may be mid-task.
         if session and session["at"]:
             quiet = min((now - session["at"]) / 60, youngest)
             verb, why = "stop" if quiet >= CONFIG["stale_minutes"] else "pause", f"quiet {span(quiet)}"
-        elif mine and not any(p.tree == tree and AGENT.search(p.args) for p in app.procs.values()):
+        elif mine and not agents:
             # Nothing says when someone last used it, so never suggest more than a pause.
             verb, why = "pause", f"up {span(youngest)}"
             if youngest < CONFIG["stale_minutes"]:
@@ -663,13 +681,20 @@ def quick_section(app, rows, width):
 
 def quick(verb, key):
     """Ranks again first, so a row from an old menu never touches work that has started since."""
-    app, _, rows, _ = gather()
-    picks = [pick for pick in quick_picks(app, rows) if pick["verb"] == verb and key in ("all", pick["key"])]
-    if not picks:
+    def current():
+        app, _, rows, _ = gather()
+        return {pick["key"]: pick for pick in quick_picks(app, rows) if pick["verb"] == verb}
+
+    picks = current()
+    keys = [k for k in picks if key in ("all", k)]
+    if not keys:
         return notify("Left it alone. It is in use again, or already gone.")
-    for pick in picks:
-        action, *args = pick["act"]
-        action(*args)
+    for number, k in enumerate(keys):
+        # Each stop takes seconds, and work can start in the next worktree meanwhile.
+        pick = (current() if number else picks).get(k)
+        if pick:
+            action, *args = pick["act"]
+            action(*args)
 
 
 def menu():
@@ -697,6 +722,8 @@ def menu():
 
     print("---")
     header(f"In use ({len(busy)})")
+    if not app.trees:
+        item("No Git repos found. Run deload.20s.py init, then set repos in config.json.")
     for row in busy:
         mark = "⏸" if row["paused"] else "●" if row["live"] else "○"
         item(f"{mark} {clean(row['name'], width)} · {row['cpu'] / CORES:.0f}%")
