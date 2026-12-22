@@ -1,0 +1,16 @@
+{
+  "repos": ["~/projects/*", "~/work/api"],
+  "simulator_limit": 1,
+  "protected_stacks": ["shared-database"],
+  "protected": ["my-tunnel"],
+  "kinds": {
+    "Rails": "bin/rails server",
+    "lint": null
+  },
+  "commands": [
+    { "label": "Open in VS Code", "run": ["code", "{path}"] },
+    { "label": "Pull", "run": ["git", "pull", "--ff-only"], "terminal": true },
+    { "label": "Delete build folder", "run": ["rm", "-r", "{path}/dist"], "confirm": "Delete dist?" },
+    { "label": "Open Activity Monitor", "run": ["open", "-a", "Activity Monitor"], "on": "menu" }
+  ]
+}
