@@ -27,7 +27,6 @@ Settings: ~/.config/deload/config.json    Add-ons: ~/.config/deload/addons/*.py
 It never signals a coding agent or an agent's own helpers. Pause and stop also skip a
 `git push`, whose hooks would fail. Only `cancel` and `push-unchecked` end a push, and both ask first."""
 
-import base64
 import contextlib
 import fcntl
 import glob
@@ -39,7 +38,6 @@ import plistlib
 import re
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 import time
@@ -809,32 +807,18 @@ def load_bar(load):
     times = load / CORES
     over = "" if times <= 1 else f" · {times:.1f}× normal" if times < 9.95 else f" · {times:.0f}× normal"
     item(f"Load {load:.0f}{over or ' · normal'} ({CORES} cores)", size="12", color=GRAY)
-    print(f" | image={gauge(times)}")
+    # A row that does nothing would lose its color.
+    print(f'{gauge(times)} | ansi=true font=Menlo size=12 bash="/usr/bin/open" param1="-a" param2="Activity Monitor" '
+          'terminal="false" tooltip="Opens Activity Monitor."')
 
 
-def gauge(times, width=560, height=28, corner=8):
-    """A PNG bar, in base64, in the style of the Storage bar in System Settings. It is four times normal at full
-    width. Green is normal, and gray after the gap is over it. The grays suit a light and a dark menu."""
-    mark, end = width // 4, max(corner, min(width, round(width * times / 4)))
-
-    def pixel(x, y):
-        if abs(x - mark) < 2 or (abs(x - end) < 2 and end < width):
-            return (0, 0, 0, 0)
-        # Only the four outer corners are round.
-        dx, dy = max(corner - x - 0.5, x + 0.5 - width + corner, 0), max(corner - y - 0.5, y + 0.5 - height + corner, 0)
-        inside = max(0.0, min(1.0, corner + 0.5 - (dx * dx + dy * dy) ** 0.5))
-        color = (128, 128, 128, 0.28) if x >= end else (48, 190, 84, 1) if x < mark else (104, 104, 108, 1)
-        return (*color[:3], round(255 * inside * color[3]))
-
-    raw = b"".join(b"\0" + bytes(v for x in range(width) for v in pixel(x, y)) for y in range(height))
-
-    def chunk(kind, data):
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-
-    # 5669 pixels a meter is 144 a inch, so a Retina screen shows it sharp at half this size.
-    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
-    png += chunk(b"pHYs", struct.pack(">IIB", 5669, 5669, 1)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
-    return base64.b64encode(png).decode()
+def gauge(times, cells=36):
+    """A bar of colored text, in the style of the Storage bar in System Settings. SwiftBar shrinks a picture to the
+    size of an icon. It is four times normal at full width: green is normal, and gray is over it."""
+    dark = os.environ.get("OS_APPEARANCE") == "Dark"
+    normal, full = cells // 4, max(1, min(cells, round(cells * times / 4)))
+    parts = [(min(full, normal), 35), (max(0, full - normal), 250 if dark else 241), (cells - full, 239 if dark else 248)]
+    return "".join(f"\033[48;5;{color}m{' ' * size}" for size, color in parts if size) + "\033[0m"
 
 
 def apps_section(procs, pressure):

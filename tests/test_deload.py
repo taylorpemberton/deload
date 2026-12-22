@@ -552,7 +552,7 @@ class DeloadTests(unittest.TestCase):
         self.server()
         self.load_health(1, pressure=2)
         for line in self.menu().splitlines()[2:]:
-            if line.strip("-") and "image=" not in line and "bash=" not in line and "href=" not in line:
+            if line.strip("-") and "bash=" not in line and "href=" not in line:
                 has_side_menu = 'refresh="true"' in line or "Memory is" in line
                 self.assertTrue("color=" in line or has_side_menu, line)
 
@@ -573,9 +573,10 @@ class DeloadTests(unittest.TestCase):
         self.load_health(1)
         self.assertIn("Nothing. A push is using the Mac", self.menu())
 
-    def test_the_load_bar_is_a_png_and_names_normal(self):
-        import base64
-        self.assertTrue(base64.b64decode(self.lb.gauge(2.5)).startswith(b"\x89PNG"))
+    def test_the_load_bar_has_one_width_and_names_normal(self):
+        for times in (0, 0.5, 1, 2.4, 4, 11):
+            self.assertEqual(self.lb.gauge(times).count(" "), 36, times)
+        self.assertEqual([part.count(" ") for part in self.lb.gauge(2.4).split("\033[")], [0, 9, 13, 14, 0])
         cores = self.lb.CORES
         for load, want in ((cores * 0.5, "· normal ("), (cores * 7, "7.0× normal"), (cores * 12, "12× normal")):
             out = io.StringIO()
