@@ -22,6 +22,7 @@ Settings: ~/.config/deload/config.json    Add-ons: ~/.config/deload/addons/*.py
 It never signals a coding agent or an agent's own helpers. Pause and stop also skip a
 `git push`, whose hooks would fail. Only `cancel` ends a push, and it asks first."""
 
+import fcntl
 import glob
 import importlib.util
 import json
@@ -75,13 +76,22 @@ DEFAULTS = {
 
 AGENT = re.compile(
     r"claude\.app/Contents/MacOS/claude|^(?:\S*/)?(?:claude|codex|cursor-agent|gemini|opencode|aider|amp)(?:\s|$)"
-    r"|^\S*(?:node|bun)\S* \S*/(?:claude|codex|gemini|opencode|amp)(?:\s|$)"
+    r"|^\S*/claude/versions/[\d.]+(?:\s|$)"
+    # Started by an interpreter, with or without options before the script.
+    r"|^\S*(?:node|bun|[Pp]ython)\S*(?: -\S+)* \S*/(?:claude|codex|cursor-agent|gemini|opencode|aider|amp)(?:\s|$)"
+    r"|^\S*(?:node|bun)\S*(?: -\S+)* \S*/(?:@openai/codex|@google/gemini-cli|@anthropic-ai/claude-code)/"
+    r"|^\S*[Pp]ython\S*(?: -\S+)* -m aider(?:\s|$)"
+)
+# Someone is typing in these, or other terminals live inside them.
+INTERACTIVE = re.compile(
+    r"^(?:\S*/)?(?:vi|vim|nvim|emacs|nano|pico|hx|helix|micro|less|man|top|htop|btop|lazygit|tmux|screen|zellij|ssh|mosh|mosh-client)(?:\s|$)"
 )
 OFF_LIMITS = re.compile(
     r"mcp-server|[Cc]laude\.app|Claude Helper|ChatGPT\.app|Codex\.app|Cursor|Visual Studio Code|Windsurf|Zed\.app"
     r"|SwiftBar|xbar|deload|shell-snapshots"
 )
 MACOS = re.compile(r"^(/System/|/usr/libexec/|/usr/sbin/|/sbin/|/Applications/(?!Xcode[^/]*\.app/Contents/Developer/))|OrbStack|com\.docker")
+PUSH_IN_FOLDER = re.compile(r"^(?:\S*/)?git(?: -c \S+| --\S+)* -C (/.+?)(?: -[cC] \S+| --?\S+)* push\b")
 PUSH = re.compile(r"^(?:\S*/)?git(?: -[cC] \S+| --?\S+)* push\b|^\S*sh \S*pre-push(?:\s|$)")
 SHELL = re.compile(r"^-?(?:\S*/)?(?:zsh|bash|sh|fish)(?:\s|$)")
 # A shell with nothing to run is a terminal tab.
@@ -97,7 +107,8 @@ def load_config():
             user = json.load(f)
         unknown = sorted(set(user) - set(DEFAULTS))
         if unknown:
-            problem = f"Unknown setting: {', '.join(unknown)}"
+            problem = f"config.json: unknown setting {', '.join(unknown)}"
+            config["broken"] = True  # It may be a misspelled protection.
         kinds = {**DEFAULTS["kinds"], **user.pop("kinds", {})}
         config.update({k: v for k, v in user.items() if k in DEFAULTS})
         config["kinds"] = {k: v for k, v in kinds.items() if v}
@@ -120,8 +131,10 @@ DRY = "--dry-run" in sys.argv
 
 def sh(*args, timeout=15, cwd=None):
     """Run a command. A missing program or a timeout reads as a failed one."""
+    # SwiftBar sets no locale. Without UTF-8, lsof escapes accents. Some locales make ps print 1,7.
+    env = {**os.environ, "PATH": PATH, "LC_ALL": "en_US.UTF-8"}
     try:
-        return subprocess.run(args, capture_output=True, text=True, timeout=timeout, cwd=cwd, env={**os.environ, "PATH": PATH})
+        return subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, cwd=cwd, env=env)
     except (OSError, subprocess.TimeoutExpired) as error:
         return subprocess.CompletedProcess(args, 1, "", str(error))
 
@@ -133,7 +146,7 @@ class Proc:
     def __init__(self, line):
         pid, ppid, self.stat, cpu, rss, self.age, self.args = line.split(None, 6)
         self.pid, self.ppid, self.cpu, self.mb = int(pid), int(ppid), float(cpu), int(rss) / 1024
-        self.tree = None
+        self.tree = self.folder = None
 
     @property
     def check(self):
@@ -182,36 +195,56 @@ def read(path):
         return ""
 
 
+def real(path):
+    """The path as the disk spells it, which is how lsof reports it. macOS ignores letter case."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            return os.fsdecode(fcntl.fcntl(fd, 50, bytes(1024)).rstrip(b"\0"))  # 50 is F_GETPATH.
+        finally:
+            os.close(fd)
+    except OSError:
+        return os.path.realpath(path)
+
+
+def owner(path, trees):
+    """The innermost worktree that holds this path."""
+    return max((t for t in trees if path == t or path.startswith(t + "/")), key=len, default=None)
+
+
+def is_push(args):
+    """ps drops the quotes, so a folder with a space counts only when it exists."""
+    match = PUSH_IN_FOLDER.match(args)
+    return bool(PUSH.search(args) or (match and os.path.isdir(match.group(1))))
+
+
 def worktrees():
     """Path to {branch, main}. Reads Git's own files, because one `git` call per repo adds up."""
     found = {}
 
-    def branch(folder):
+    def branch(folder, tree):
         head = read(f"{folder}/HEAD")
+        if head == "ref: refs/heads/.invalid":  # The reftable format keeps the real one elsewhere.
+            return sh("git", "-C", tree, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip()
         return head[16:] if head.startswith("ref: refs/heads/") else ""
 
     for pattern in CONFIG["repos"]:
         for repo in sorted(glob.glob(os.path.expanduser(pattern))):
-            repo = os.path.realpath(repo)
+            repo = real(repo)
             if not os.path.isdir(f"{repo}/.git"):
                 continue
-            found[repo] = {"branch": branch(f"{repo}/.git"), "main": repo}
+            found[repo] = {"branch": branch(f"{repo}/.git", repo), "main": repo}
             for folder in glob.glob(f"{glob.escape(repo)}/.git/worktrees/*"):
                 gitfile = read(f"{folder}/gitdir")
-                tree = os.path.realpath(os.path.dirname(os.path.join(folder, gitfile))) if gitfile else ""
+                tree = real(os.path.dirname(os.path.join(folder, gitfile))) if gitfile else ""
                 if tree and os.path.isdir(tree):
-                    found[tree] = {"branch": branch(folder), "main": repo}
+                    found[tree] = {"branch": branch(folder, tree), "main": repo}
     return found
 
 
 def assign(procs, trees):
     """Give each process the worktree it runs in. A path in the arguments counts only for one
     that runs from /, since a command can name a worktree it has nothing to do with."""
-    by_length = sorted(trees, key=len, reverse=True)
-
-    def tree_of(path):
-        return next((t for t in by_length if path == t or path.startswith(t + "/")), None)
-
     folder, pid = {}, None
     for line in sh("lsof", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fpn").stdout.splitlines():
         if line[0] == "p":
@@ -219,12 +252,12 @@ def assign(procs, trees):
         elif line[0] == "n":
             folder[pid] = line[1:]
     for p in procs.values():
-        where = folder.get(p.pid)
+        where = p.folder = folder.get(p.pid)
         if where == "/":
             paths = re.findall(re.escape(HOME) + r"/[^\s:'\"]+", p.args)
-            p.tree = next((t for t in map(tree_of, paths) if t), None)
+            p.tree = next((t for t in (owner(path, trees) for path in paths) if t), None)
         elif where:
-            p.tree = tree_of(where)
+            p.tree = owner(where, trees)
 
 
 # --- what a button may touch -------------------------------------------------------------
@@ -245,6 +278,7 @@ def belongs_to_agent(p, procs):
 def off_limits(p, procs):
     return bool(
         p.pid in (1, os.getpid()) or OFF_LIMITS.search(p.args) or MACOS.search(p.args) or TERMINAL.match(p.args)
+        or INTERACTIVE.match(p.args)
         or any(re.search(pattern, p.args) for pattern in CONFIG["protected"]) or belongs_to_agent(p, procs)
     )
 
@@ -252,7 +286,7 @@ def off_limits(p, procs):
 def push_pids(procs):
     """Every process of a command that is pushing: the script around it and the pipe after it too."""
     tops = []
-    for push in [p for p in procs.values() if PUSH.search(p.args)]:
+    for push in [p for p in procs.values() if is_push(p.args)]:
         top = push
         for a in ancestors(push, procs):
             is_app = OFF_LIMITS.search(a.args) and "shell-snapshots" not in a.args
@@ -264,7 +298,7 @@ def push_pids(procs):
 
 
 def pushing_trees(procs):
-    return {p.tree for p in procs.values() if p.tree and PUSH.search(p.args)}
+    return {p.tree for p in procs.values() if p.tree and is_push(p.args)}
 
 
 def controllable(tree, procs):
@@ -276,19 +310,23 @@ def controllable(tree, procs):
     ]
 
 
-def stacks(procs):
-    """Compose projects by name. A docker call can start a stopped engine, so look first."""
+def stacks(procs, trees, protected=False):
+    """Compose projects by name, or None when Docker gives no answer. `protected` adds the ones no
+    button may touch. A docker call can start a stopped engine, so look first."""
     if not any(DOCKER_ENGINE.search(p.args) for p in procs.values()):
         return {}
     keys = ("project", "project.working_dir", "oneoff")
     form = "\t".join('{{.Label "com.docker.compose.%s"}}' % key for key in keys) + "\t{{.State}}"
-    found = {}
-    for line in sh("docker", "ps", "--format", form).stdout.splitlines():
+    answer, found = sh("docker", "ps", "--format", form), {}
+    if answer.returncode:
+        return None
+    for line in answer.stdout.splitlines():
         project, folder, oneoff, state = (line.split("\t") + [""] * 4)[:4]
-        if not project or project in CONFIG["protected_stacks"]:
+        if not project or (project in CONFIG["protected_stacks"] and not protected):
             continue
         stack = found.setdefault(project, {"dirs": set(), "oneoff": False, "paused": False})
-        stack["dirs"].add(os.path.realpath(folder) if folder else "")
+        # A folder that is gone belongs to no one, even when it was inside the main checkout.
+        stack["dirs"].add(owner(real(folder), trees) if os.path.isdir(folder) else None)
         stack["oneoff"] |= oneoff == "True"
         stack["paused"] |= state == "paused"
     return found
@@ -297,7 +335,7 @@ def stacks(procs):
 def stacks_of(tree, found):
     """A stack with folders from two worktrees belongs to the one that named it."""
     name = re.sub(r"[^a-z0-9_-]", "", os.path.basename(tree).lower())
-    return {k: v for k, v in found.items() if v["dirs"] == {tree} or (k == name and tree in v["dirs"])}
+    return {k: v for k, v in (found or {}).items() if v["dirs"] == {tree} or (k == name and tree in v["dirs"])}
 
 
 def simulators(procs):
@@ -334,7 +372,7 @@ def claude_sessions():
                     data = json.load(f)
                 row = {
                     "changed": changed, "title": data.get("title") or "",
-                    "tree": os.path.realpath(data.get("worktreePath") or data.get("cwd") or "/"),
+                    "tree": real(data.get("worktreePath") or data.get("cwd") or "/"),
                     "at": (data.get("lastActivityAt") or 0) / 1000, "archived": bool(data.get("isArchived")),
                 }
         except (OSError, ValueError, KeyError, TypeError):
@@ -392,6 +430,16 @@ def ask_addons(loaded, hook, *args):
         try:
             answer = getattr(module, hook)(*args)
             yield name, answer if isinstance(answer, dict) else list(answer or [])
+        except Exception as error:
+            loaded[name] = f"{type(error).__name__}: {error}"
+
+
+def addon_rows(loaded, hook, depth, *args):
+    for name, rows in ask_addons(loaded, hook, *args):
+        try:
+            if hook == "menu":
+                print("---")
+            print_rows(name, rows, depth)
         except Exception as error:
             loaded[name] = f"{type(error).__name__}: {error}"
 
@@ -475,9 +523,12 @@ def gather():
     loaded = addons()
     app = App(procs, trees)
     sessions = claude_sessions()
-    for _, answer in ask_addons(loaded, "sessions", app):
-        sessions.update({os.path.realpath(k): v for k, v in dict(answer).items()})
-    found, sims, pushing = stacks(procs), simulators(procs), pushing_trees(procs)
+    for name, answer in ask_addons(loaded, "sessions", app):
+        try:
+            sessions.update({real(k): {"title": str(v.get("title") or ""), "at": float(v["at"])} for k, v in dict(answer).items()})
+        except Exception as error:
+            loaded[name] = f"sessions: {type(error).__name__}: {error}"
+    found, sims, pushing = stacks(procs, trees), simulators(procs), pushing_trees(procs)
     now, rows = time.time(), []
     for tree, info in trees.items():
         mine, session, name = controllable(tree, procs), sessions.get(tree), os.path.basename(tree)
@@ -514,9 +565,7 @@ def menu():
         apps_section(procs)
     if "jobs" not in hide:
         jobs_section(procs, names, rows, sims, width)
-    for name, answer in ask_addons(loaded, "menu", app):
-        print("---")
-        print_rows(name, answer, 0)
+    addon_rows(loaded, "menu", 0, app)
 
     print("---")
     header(f"In use ({len(busy)})")
@@ -554,7 +603,7 @@ def apps_section(procs):
 def jobs_section(procs, names, rows, sims, width):
     jobs = []
     for p in procs.values():
-        if re.match(r"^\S*git\b", p.args) and PUSH.search(p.args):
+        if re.match(r"^\S*git\b", p.args) and is_push(p.args):
             jobs.append(("Push", p))
         elif p.kind in CONFIG["jobs"] and not SHELL.match(p.args) and not off_limits(p, procs):
             parent = procs.get(p.ppid)
@@ -595,8 +644,7 @@ def details(row, depth, app, loaded, width):
         item(f"{len(mine)} processes · {row['mb'] / 1024:.1f} GB memory", depth)
         for p in sorted(mine, key=lambda p: (-p.cpu, -p.mb))[:12]:
             process_item(p, depth + 1)
-    for name, answer in ask_addons(loaded, "worktree", app, tree):
-        print_rows(name, answer, depth)
+    addon_rows(loaded, "worktree", depth, app, tree)
     item("Open in Finder", depth, bash="/usr/bin/open", param1=tree, terminal="false")
     command_items("worktree", tree, depth)
     if mine or row["stacks"]:
@@ -657,22 +705,32 @@ def end(mine):
 
 def cancel(pid, check):
     """End one process and what it started."""
-    procs, _ = snapshot()
+    procs, trees = snapshot()
     p = procs.get(int(pid))
     if not p or p.check != check:
         return notify("That job already finished.")
     if off_limits(p, procs):
         return notify("Kept it. It belongs to a coding agent or to macOS.")
     where = os.path.basename(p.tree) if p.tree else "no worktree"
-    is_push = p.pid in push_pids(procs)
-    if is_push and not DRY and not confirm(
+    pushing = p.pid in push_pids(procs)
+    if pushing and not DRY and not confirm(
         f"Cancel the push from {where}?\n\nNothing reaches the server. Your commits stay on this Mac.", "Cancel push"
     ):
         return None
-    count = end([q for q in with_children([p], procs).values() if not off_limits(q, procs)])
-    if is_push and p.tree and not DRY:
+    if pushing and not DRY:
+        # Looked up again: the dialog can sit open while the push ends and its pids go to others.
+        procs, trees = snapshot()
+        p = procs.get(int(pid))
+        if not p or p.check != check:
+            return notify("That job already finished.")
+    # The ssh under a push is the push's own connection.
+    count = end([
+        q for q in with_children([p], procs).values()
+        if not off_limits(q, procs) or (pushing and re.match(r"^(?:\S*/)?ssh\s", q.args))
+    ])
+    if pushing and p.tree and not DRY:
         # A hook's tests can run in a one-off container that outlives the push.
-        for project in stacks_of(p.tree, stacks(procs)):
+        for project in stacks_of(p.tree, stacks(procs, trees)):
             label = "label=com.docker.compose."
             left = sh("docker", "ps", "-q", "--filter", f"{label}project={project}", "--filter", f"{label}oneoff=True").stdout.split()
             if left:
@@ -689,20 +747,33 @@ def signal_tree(tree, verb):
         count = end(mine)
     else:
         count = send(mine, signal.SIGSTOP if verb == "pause" else signal.SIGCONT)
-    for project, stack in stacks_of(tree, stacks(procs)).items():
+    found, failed = stacks(procs, trees), []
+    for project, stack in stacks_of(tree, found).items():
         # A one-off container is a test run or a push in progress.
         if stack["oneoff"] or (verb == "resume" and not stack["paused"]):
             continue
         command = ["docker", "compose", "-p", project, {"pause": "pause", "resume": "unpause", "stop": "stop"}[verb]]
-        print("would run " + " ".join(command)) if DRY else sh(*command, timeout=90)
+        if DRY:
+            print("would run " + " ".join(command))
+        elif sh(*command, timeout=90).returncode:
+            failed.append(project)
     done = {"pause": "Paused", "resume": "Resumed", "stop": "Stopped"}[verb]
     kept = " The push in progress was left alone." if tree in pushing_trees(procs) else ""
+    if found is None:
+        kept += " Docker did not answer, so its containers did not change."
+    elif failed:
+        kept += f" Docker could not {verb} {', '.join(failed)}."
     notify(f"{done} {name}: {count} processes.{kept}")
 
 
 def open_pr(tree, branch):
     """Why pull requests keep this worktree, or None."""
-    if not CONFIG["check_open_prs"] or "github" not in sh("git", "-C", tree, "remote", "-v").stdout:
+    if not CONFIG["check_open_prs"]:
+        return None
+    remotes = sh("git", "-C", tree, "remote", "-v")
+    if remotes.returncode:
+        return "Git could not read its remotes."
+    if "github" not in remotes.stdout:
         return None
     prs = sh("gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number", "--jq", ".[].number", timeout=60, cwd=tree)
     if prs.returncode:
@@ -715,13 +786,24 @@ def refuse_removal(tree, trees, procs):
     branch = trees[tree]["branch"]
     if tree == trees[tree]["main"]:
         return "It is the main checkout."
+    if any(t.startswith(tree + "/") for t in trees):
+        return "Another worktree is inside it. Remove that one first."
+    me = procs.get(os.getpid())
+    if not me or not me.folder:
+        return "macOS did not say what is running in it. Try again."
     if any(p.tree == tree and AGENT.search(p.args) for p in procs.values()):
         return "A coding agent is open in it. Close that session first."
     if tree in pushing_trees(procs):
         return "A push is in progress."
-    if controllable(tree, procs) or stacks_of(tree, stacks(procs)):
+    kept = [*CONFIG["protected"], INTERACTIVE.pattern]
+    if any(p.tree == tree and any(re.search(pattern, p.args) for pattern in kept) for p in procs.values()):
+        return "An editor, a terminal program or a protected process is open in it."
+    found = stacks(procs, trees, protected=True)
+    if found is None:
+        return "Docker did not say what is running in it. Try again."
+    if controllable(tree, procs) or any(tree in stack["dirs"] for stack in found.values()):
         return "It still has something running. Stop it first."
-    status = sh("git", "-C", tree, "status", "--porcelain", timeout=60)
+    status = sh("git", "-C", tree, "status", "--porcelain", "--untracked-files=normal", timeout=60)
     if status.returncode:
         return "Git could not read it."
     if status.stdout.strip():
@@ -754,7 +836,7 @@ def remove(tree):
     if reason:
         return notify(f"Kept {name}. {reason}")
     # No --force, so Git refuses too when something changed.
-    result = sh("git", "-C", trees[tree]["main"], "worktree", "remove", tree, timeout=600)
+    result = sh("git", "-C", trees[tree]["main"], "-c", "status.showUntrackedFiles=normal", "worktree", "remove", tree, timeout=600)
     notify(f"Could not remove {name}: {result.stderr.strip()[:120]}" if result.returncode else f"Removed {name}. Its branch stays.")
 
 

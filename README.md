@@ -40,11 +40,11 @@ It is one Python file with no packages to install. It uses the Python that comes
 ## What it will not touch
 
 - **Coding agents and their helpers**, such as MCP servers. What an agent starts through a shell, such as a dev server, is fair game.
-- **Terminal tabs and macOS itself.**
+- **Terminal tabs, editors, tmux, ssh, and macOS itself.**
 - **A `git push`.** Pause and stop skip it. Cancel ends it, after asking.
 - **Docker stacks you protect** in the settings.
 
-**Remove** asks first. It refuses when an agent is open, a pull request is open, files are uncommitted, or something is running. The branch and its commits stay. Files that Git ignores, such as `.env`, are deleted with the folder.
+**Remove** asks first. It refuses when an agent is open, a pull request is open, files are uncommitted, something is running, or another worktree is inside it. It also refuses when it can't check one of these. The branch and its commits stay. Files that Git ignores, such as `.env`, are deleted with the folder.
 
 A paused test can time out, and a paused server still uses memory.
 
@@ -54,7 +54,7 @@ A paused test can time out, and a paused server still uses memory.
 ~/deload/deload.20s.py init
 ```
 
-This writes `~/.config/deload/config.json`. Every setting is optional. See [examples/config.json](examples/config.json).
+This writes `~/.config/deload/config.json`. Every setting is optional. A misspelled one locks the buttons until you fix it. See [examples/config.json](examples/config.json).
 
 | Setting | What it does |
 | --- | --- |

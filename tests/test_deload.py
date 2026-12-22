@@ -210,6 +210,135 @@ class DeloadTests(unittest.TestCase):
         self.lb.main(["call", "good", "mark", self.tree])
         self.assertTrue(os.path.exists(f"{self.tree}/marked"))
 
+    def fake_docker(self, rows="", ps=0, compose=0):
+        real, calls = self.lb.sh, []
+
+        def fake(*args, **kwargs):
+            if args[0] != "docker":
+                return real(*args, **kwargs)
+            calls.append(args)
+            return subprocess.CompletedProcess(args, ps if args[1] == "ps" else compose, rows if args[1] == "ps" else "", "")
+
+        self.lb.sh = fake
+        self.lb.DOCKER_ENGINE = self.lb.re.compile("launchd")
+        return calls
+
+    def assert_kept(self, reason):
+        self.answer = True
+        self.lb.remove(self.tree)
+        self.assertIn(reason, self.said[-1])
+        self.assertEqual(self.asked, [])
+        self.assertTrue(os.path.isdir(self.tree))
+
+    def test_remove_sees_new_files_that_git_is_told_to_hide(self):
+        git(self.repo, "config", "status.showUntrackedFiles", "no")
+        with open(f"{self.tree}/new.txt", "w") as f:
+            f.write("x")
+        self.assert_kept("uncommitted")
+
+    def test_remove_keeps_a_worktree_with_another_inside(self):
+        with open(f"{self.repo}/.git/info/exclude", "a") as f:
+            f.write("nested/\n")
+        git(self.repo, "worktree", "add", "-q", "-b", "inner", f"{self.tree}/nested/inner")
+        self.assert_kept("inside it")
+
+    def test_remove_refuses_when_a_check_fails(self):
+        real = self.lb.sh
+        for program, reason in (("lsof", "macOS did not say"), ("docker", "Docker did not say")):
+            self.lb.DOCKER_ENGINE = self.lb.re.compile("launchd")
+            self.lb.sh = lambda *a, **k: real("false") if a[0] == program else real(*a, **k)
+            self.assert_kept(reason)
+        self.lb.sh = lambda *a, **k: real("false") if "remote" in a else real(*a, **k)
+        self.lb.DOCKER_ENGINE = self.lb.re.compile("no engine")
+        self.assert_kept("remotes")
+
+    def test_remove_counts_protected_stacks_and_programs(self):
+        self.load(protected_stacks=["shared"], protected=["sleep 61"])
+        self.fake_docker(f"shared\t{self.tree}\tFalse\trunning\n")
+        self.assert_kept("something running")
+        self.start("/bin/sleep", "61")
+        self.assert_kept("protected process")
+
+    def test_accents_and_letter_case_still_match_their_processes(self):
+        folder = f"{self.base}/Caf\u00e9"
+        os.makedirs(folder)
+        git(folder, "init", "-q")
+        self.load(repos=[f"{self.base}/caf\u00e9"])
+        os.environ.pop("LANG", None), os.environ.pop("LC_ALL", None)
+        p = self.start("/bin/sleep", "60", cwd=folder)
+        self.assertIsNotNone(self.proc(p.pid).tree)
+
+    def test_a_comma_locale_and_odd_bytes_do_not_break_the_menu(self):
+        os.environ["LC_ALL"] = "de_DE.UTF-8"
+        self.addCleanup(os.environ.pop, "LC_ALL", None)
+        self.start("/bin/sh", "-c", "sleep 60; :", b"\xff\xfe")
+        self.assertIn("In use", self.menu())
+
+    def test_the_reftable_format_gives_the_real_branch(self):
+        folder = f"{self.base}/ref"
+        if subprocess.run(["git", "init", "-q", "-b", "main", "--ref-format=reftable", folder], capture_output=True).returncode:
+            self.skipTest("this git has no reftable")
+        git(folder, "commit", "-q", "--allow-empty", "-m", "start")
+        git(folder, "worktree", "add", "-q", "--detach", f"{self.base}/loose")
+        self.load(repos=[folder])
+        trees = self.lb.worktrees()
+        self.assertEqual((trees[folder]["branch"], trees[f"{self.base}/loose"]["branch"]), ("main", ""))
+
+    def test_agents_and_interactive_programs_are_recognized(self):
+        agents = [
+            "/opt/venv/bin/python3 /opt/venv/bin/aider --model x", "python3 -m aider", "node --flag=1 /opt/homebrew/bin/gemini",
+            "node /x/node_modules/@openai/codex/bin/codex.js", "/Users/x/.local/share/claude/versions/2.1.0 --resume",
+        ]
+        work = ["node /x/node_modules/.bin/vite", "python3 /x/manage.py runserver", "python3 -m pytest", "node /x/claude/server.js", "/bin/zsh -c ls /x/claude/versions/2.1.0"]
+        self.assertEqual([a for a in agents + work if self.lb.AGENT.search(a)], agents)
+        for args in ("tmux new -s a", "/usr/bin/vim a.py", "nvim", "ssh host"):
+            p = self.lb.Proc(f"20 1 S 0.0 100 00:01 {args}")
+            self.assertTrue(self.lb.off_limits(p, {20: p}), args)
+
+    def test_a_push_from_a_folder_with_a_space(self):
+        folder = f"{self.base}/my app"
+        os.makedirs(folder)
+        self.assertTrue(self.lb.is_push(f"git -C {folder} push origin main"))
+        self.assertTrue(self.lb.is_push(f"git -C {folder} -c a=b push"))
+        self.assertFalse(self.lb.is_push(f"git -C {self.base} log push"))
+
+    def test_cancel_looks_again_after_the_dialog(self):
+        push, sent = self.push(), []
+        check = self.proc(push.pid).check
+        self.lb.send = lambda mine, sig: sent.append(mine) or 0
+
+        def confirm(text, button):
+            push.kill(), push.wait()
+            return True
+
+        self.lb.confirm = confirm
+        self.lb.cancel(str(push.pid), check)
+        self.assertEqual((self.said[-1], sent), ("That job already finished.", []))
+
+    def test_a_stack_in_a_subfolder_belongs_to_its_worktree_and_failures_show(self):
+        os.makedirs(f"{self.tree}/docker")
+        calls = self.fake_docker(f"x\t{self.tree}/docker\tFalse\trunning\n", compose=1)
+        self.lb.signal_tree(self.tree, "stop")
+        self.assertIn(("docker", "compose", "-p", "x", "stop"), calls)
+        self.assertIn("could not stop x", self.said[-1])
+        self.assert_kept("something running")
+
+    def test_a_misspelled_setting_locks_the_buttons(self):
+        self.load(protected_stack=["shared"])
+        self.assertIn("unknown setting protected_stack", self.menu())
+        self.lb.main(["stop", self.tree])
+        self.assertIn("Fix config.json", self.said[-1])
+
+    def test_a_malformed_addon_answer_stays_contained(self):
+        self.load(addons={
+            "a": f"def sessions(app):\n    return {{{self.tree!r}: {{'title': 'x'}}}}\n",
+            "b": "def menu(app):\n    return [{'run': ['x']}]\n",
+            "c": "def worktree(app, tree):\n    return [5]\n",
+        })
+        menu = self.menu()
+        for text in ("a.py: sessions: KeyError", "b.py: KeyError", "c.py: ", "\nRefresh"):
+            self.assertIn(text, menu)
+
     def test_the_examples_load(self):
         examples = {}
         for name in ("ports", "template"):
